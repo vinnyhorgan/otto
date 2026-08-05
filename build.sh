@@ -21,6 +21,9 @@ core/mednafen/hw_video/huc6270/vdc.cpp
 core/mednafen/hw_sound/pce_psg/pce_psg.cpp
 core/mednafen/hw_misc/arcade_card/arcade_card.cpp
 core/mednafen/git.cpp
+core/mednafen/state.cpp
+core/mednafen/video/resize.cpp
+core/mednafen/time/Time_POSIX.cpp
 core/mednafen/video/convert.cpp
 core/mednafen/endian.cpp
 core/mednafen/error.cpp
@@ -44,7 +47,7 @@ core/trio/triostr.c
 core/trio/trionan.c
 "
 
-DEFINES="-DLSB_FIRST -DMDFN_PSS_STYLE=1 -DHAVE_MKDIR -DHAVE_FSTAT -DHAVE_LSEEK -DHAVE_FTRUNCATE -DHAVE_UNLINK -DMDFN_DISABLE_PICPIE_ERRWARN -DNDEBUG"
+DEFINES="-DLSB_FIRST -DMEDNAFEN_VERSION=\\\"1.32.1\\\" -DMEDNAFEN_VERSION_NUMERIC=0x00103201 -DMDFN_PSS_STYLE=1 -DHAVE_MKDIR -DHAVE_FSTAT -DHAVE_LSEEK -DHAVE_FTRUNCATE -DHAVE_UNLINK -DMDFN_DISABLE_PICPIE_ERRWARN -DNDEBUG"
 FLAGS="-O2 -fwrapv -fsigned-char -fno-strict-aliasing -Icore"
 GCCFLAGS="-fno-aggressive-loop-optimizations"
 

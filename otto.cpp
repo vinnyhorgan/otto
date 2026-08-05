@@ -20,6 +20,10 @@
 #include <mednafen/mednafen.h>
 #include <mednafen/general.h>
 #include <mednafen/state.h>
+#include <mednafen/movie.h>
+#include <mednafen/netplay.h>
+#include <mednafen/state-driver.h>
+#include <mednafen/netplay-driver.h>
 #include <mednafen/mempatcher.h>
 #include <mednafen/player.h>
 #include <mednafen/video.h>
@@ -194,11 +198,24 @@ bool MDFN_DumpToFile(const std::string& path, const std::vector<PtrLengthPair>& 
  return true;
 }
 
-// ---- save states (stubbed for phase 1) ------------------------------------
+// ---- save states -----------------------------------------------------------
+// The real mednafen serialization (state.cpp) is compiled in; these are the
+// frontend hooks it links against. Movie recording and netplay do not exist
+// in otto, so their hooks are inert.
 
-bool MDFNSS_StateAction(StateMem* sm, const unsigned load, const bool data_only, const SFORMAT* sf, const char* name, const bool optional) noexcept
+int MDFNnetplay = 0;
+void NetplaySendState(void) { }
+bool MDFNMOV_IsRecording(void) noexcept { return false; }
+void MDFNMOV_RecordState(void) noexcept { }
+void MDFNI_SelectMovie(int w) { }
+void MDFND_SetStateStatus(StateStatusStruct* status) noexcept { }
+void MDFND_NetplayText(const char* text, bool NetEcho) { }
+
+// mednafen.cpp's version also serializes removable-media status; otto has
+// no removable media, so the game's own StateAction is the whole state.
+void MDFN_StateAction(StateMem* sm, const unsigned load, const bool data_only)
 {
- return true;
+ MDFNGameInfo->StateAction(sm, load, data_only);
 }
 
 // ---- driver-side output ----------------------------------------------------
@@ -404,6 +421,44 @@ static void CloseROM(void)
  Loaded = false;
 }
 
+// ---- save states: full machine snapshots via mednafen's SM format ----------
+
+static bool SaveState(std::vector<uint8>& out)
+{
+ if(!Loaded)
+  return false;
+ try
+ {
+  MemoryStream ms(65536, -1);
+  MDFNSS_SaveSM(&ms);
+  out.assign(ms.map(), ms.map() + ms.size());
+ }
+ catch(std::exception& e)
+ {
+  fprintf(stderr, "[otto] state save failed: %s\n", e.what());
+  return false;
+ }
+ return true;
+}
+
+static bool LoadState(const uint8* data, size_t size)
+{
+ if(!Loaded)
+  return false;
+ try
+ {
+  MemoryStream ms(size, true);
+  memcpy(ms.map(), data, size);
+  MDFNSS_LoadSM(&ms);
+ }
+ catch(std::exception& e)
+ {
+  fprintf(stderr, "[otto] state load failed: %s\n", e.what());
+  return false;
+ }
+ return true;
+}
+
 }	// namespace Otto
 
 // ============================================================================
@@ -467,17 +522,35 @@ static void WriteWAV(const char* path, const std::vector<int16>& samples, uint32
  fclose(fp);
 }
 
+// FNV-1a over the visible region (per-line widths) of the current frame.
+static uint32 VisibleHash(void)
+{
+ const auto& dr = Otto::Espec.DisplayRect;
+ uint32 h = 2166136261u;
+ for(int y = dr.y; y < dr.y + dr.h; y++)
+ {
+  const int lw = (Otto::Espec.LineWidths[y] > 0) ? Otto::Espec.LineWidths[y] : dr.w;
+  const uint8* p = (const uint8*)(Otto::Surface->pixels + (size_t)y * Otto::Surface->pitchinpix + dr.x);
+  for(int i = 0; i < lw * 4; i++)
+   h = (h ^ p[i]) * 16777619u;
+ }
+ return h;
+}
+
 int main(int argc, char** argv)
 {
  if(argc < 2)
  {
-  fprintf(stderr, "usage: %s <rom.pce> [frames=300] [dump_every=60] [outdir=.]\n", argv[0]);
+  fprintf(stderr, "usage: %s <rom.pce> [frames=300] [dump_every=60] [outdir=.] [statetest]\n", argv[0]);
+  fprintf(stderr, "  statetest: run <frames>, snapshot, run 100 more, restore, run 100 again —\n");
+  fprintf(stderr, "             the two continuations must hash identically\n");
   return 1;
  }
  const char* rom_path = argv[1];
  const int frames = (argc > 2) ? atoi(argv[2]) : 300;
  const int dump_every = (argc > 3) ? atoi(argv[3]) : 60;
  const std::string outdir = (argc > 4) ? argv[4] : ".";
+ const bool statetest = (argc > 5) && !strcmp(argv[5], "statetest");
 
  std::vector<uint8> rom;
  {
@@ -512,6 +585,38 @@ int main(int argc, char** argv)
 
  if(!Otto::LoadROM(rom.data(), rom.size(), fbase.c_str()))
   return 1;
+
+ if(statetest)
+ {
+  for(int f = 0; f < frames; f++)
+   Otto::RunFrame(0, false);
+
+  std::vector<uint8> snap;
+  if(!Otto::SaveState(snap))
+  {
+   fprintf(stderr, "[otto] statetest: save failed\n");
+   return 1;
+  }
+
+  for(int f = 0; f < 100; f++)
+   Otto::RunFrame(0, false);
+  const uint32 hash_a = VisibleHash();
+
+  if(!Otto::LoadState(snap.data(), snap.size()))
+  {
+   fprintf(stderr, "[otto] statetest: load failed\n");
+   return 1;
+  }
+
+  for(int f = 0; f < 100; f++)
+   Otto::RunFrame(0, false);
+  const uint32 hash_b = VisibleHash();
+
+  printf("[otto] statetest: state=%zu bytes, continuation A=%08x B=%08x -> %s\n",
+         snap.size(), hash_a, hash_b, (hash_a == hash_b) ? "PASS" : "FAIL");
+  Otto::CloseROM();
+  return (hash_a == hash_b) ? 0 : 1;
+ }
 
  std::vector<int16> all_audio;
  uint64 total_cycles = 0;
@@ -599,6 +704,24 @@ EMSCRIPTEN_KEEPALIVE int32_t* otto_linewidths_ptr(void) { return Otto::LineWidth
 // audio access
 EMSCRIPTEN_KEEPALIVE int16_t* otto_sound_ptr(void) { return Otto::SoundBuf.data(); }
 EMSCRIPTEN_KEEPALIVE int otto_sound_frames(void) { return Otto::Espec.SoundBufSize; }
+
+// save states: otto_state_save() returns the snapshot size (0 = failure) and
+// keeps the data readable at otto_state_ptr() until the next call.
+static std::vector<uint8> StateBuf;
+
+EMSCRIPTEN_KEEPALIVE int otto_state_save(void)
+{
+ if(!Otto::SaveState(StateBuf))
+  return 0;
+ return (int)StateBuf.size();
+}
+
+EMSCRIPTEN_KEEPALIVE uint8_t* otto_state_ptr(void) { return StateBuf.data(); }
+
+EMSCRIPTEN_KEEPALIVE int otto_state_load(const uint8_t* data, int size)
+{
+ return Otto::LoadState(data, (size_t)size) ? 1 : 0;
+}
 
 }	// extern "C"
 

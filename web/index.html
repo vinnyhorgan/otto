@@ -49,7 +49,8 @@
    <kbd>Shift</kbd> Select &nbsp; <kbd>Enter</kbd> Run
   </div>
   <div class="keys">
-   <kbd>A</kbd><kbd>S</kbd><kbd>D</kbd><kbd>F</kbd> III&ndash;VI &nbsp; <kbd>M</kbd> 2/6-button switch
+   <kbd>A</kbd><kbd>S</kbd><kbd>D</kbd><kbd>F</kbd> III&ndash;VI &nbsp; <kbd>M</kbd> 2/6-button switch &nbsp;
+   <kbd>F5</kbd> save state &nbsp; <kbd>F8</kbd> load state
   </div>
  </div>
  <input type="file" id="file" accept=".pce,.sgx">
@@ -70,6 +71,8 @@ const AUDIO_TARGET = 0.10;       // seconds of buffered audio to maintain
 const MAX_FRAMES_PER_TICK = 5;
 
 const statusEl = document.getElementById('status');
+let statusHold = 0;
+function flash(msg) { statusEl.textContent = msg; statusHold = performance.now() + 2500; }
 const overlay = document.getElementById('overlay');
 const fileInput = document.getElementById('file');
 
@@ -244,10 +247,12 @@ const KEYMAP = {
 addEventListener('keydown', (e) => {
  if (e.code === 'KeyM' && !e.repeat) {
   mode6 = !mode6;
-  statusEl.textContent = `pad mode: ${mode6 ? '6-button' : '2-button'}`;
+  flash(`pad mode: ${mode6 ? '6-button' : '2-button'}`);
   e.preventDefault();
   return;
  }
+ if (e.code === 'F5') { e.preventDefault(); if (!e.repeat) saveStateSlot(); return; }
+ if (e.code === 'F8') { e.preventDefault(); if (!e.repeat) loadStateSlot(); return; }
  if (e.code in KEYMAP) { buttons |= 1 << KEYMAP[e.code]; e.preventDefault(); }
 });
 addEventListener('keyup', (e) => {
@@ -307,9 +312,73 @@ function persistBRAM(base) {
  } catch (e) { /* no save file: game never used BRAM */ }
 }
 
-// closing the page closes the game, which flushes BRAM to MEMFS; then mirror it
+/* ========================== save states ============================== */
+/* Full machine snapshots (mednafen SM format, ~180 KB) in IndexedDB.
+   F5 = save slot, F8 = load slot (falls back to the pagehide auto-save). */
+
+const idb = () => new Promise((res, rej) => {
+ const rq = indexedDB.open('otto', 1);
+ rq.onupgradeneeded = () => rq.result.createObjectStore('states');
+ rq.onsuccess = () => res(rq.result);
+ rq.onerror = () => rej(rq.error);
+});
+const idbPut = async (key, val) => {
+ const db = await idb();
+ return new Promise((res, rej) => {
+  const tx = db.transaction('states', 'readwrite');
+  tx.objectStore('states').put(val, key);
+  tx.oncomplete = res; tx.onerror = () => rej(tx.error);
+ });
+};
+const idbGet = async (key) => {
+ const db = await idb();
+ return new Promise((res, rej) => {
+  const rq = db.transaction('states').objectStore('states').get(key);
+  rq.onsuccess = () => res(rq.result); rq.onerror = () => rej(rq.error);
+ });
+};
+
+function snapshotState() {
+ const size = M._otto_state_save();
+ if (!size) return null;
+ const out = new Uint8Array(size);
+ out.set(new Uint8Array(M.HEAPU8.buffer, M._otto_state_ptr(), size));
+ return out;
+}
+
+function applyState(bytes) {
+ const p = M._malloc(bytes.length);
+ M.HEAPU8.set(bytes, p);
+ const ok = M._otto_state_load(p, bytes.length);
+ M._free(p);
+ return !!ok;
+}
+
+async function saveStateSlot() {
+ if (!romLoaded) return;
+ const snap = snapshotState();
+ if (!snap) { flash('state save failed'); return; }
+ try { await idbPut(`state.${savBase}`, snap); flash('state saved'); }
+ catch (e) { flash('state save failed: ' + e); }
+}
+
+async function loadStateSlot() {
+ if (!romLoaded) return;
+ try {
+  const snap = (await idbGet(`state.${savBase}`)) || (await idbGet(`auto.${savBase}`));
+  if (!snap) { flash('no saved state for this game'); return; }
+  flash(applyState(snap) ? 'state loaded' : 'state load failed');
+ } catch (e) { flash('state load failed: ' + e); }
+}
+
+// closing the page: auto-snapshot the machine, close the game (flushes BRAM
+// to MEMFS), and mirror BRAM. The IndexedDB write is best-effort here.
 addEventListener('pagehide', () => {
- if (romLoaded) { M._otto_close(); persistBRAM(savBase); }
+ if (!romLoaded) return;
+ const snap = snapshotState();
+ if (snap) idbPut(`auto.${savBase}`, snap).catch(() => {});
+ M._otto_close();
+ persistBRAM(savBase);
 });
 
 /* ============================ main loop ============================== */
@@ -333,7 +402,8 @@ function tick() {
  if (now - lastFpsT > 1000) {
   fps = framesSince * 1000 / (now - lastFpsT);
   framesSince = 0; lastFpsT = now;
-  statusEl.textContent = `running · ${fps.toFixed(1)} fps · audio buffer ${((audioSent - actx.currentTime) * 1000) | 0} ms`;
+  if (now > statusHold)
+   statusEl.textContent = `running · ${fps.toFixed(1)} fps · audio buffer ${((audioSent - actx.currentTime) * 1000) | 0} ms`;
  }
 }
 
@@ -362,6 +432,11 @@ async function loadROM(buf, name) {
  romLoaded = true;
  overlay.classList.add('hidden');
  statusEl.textContent = `running ${name}`;
+
+ // resume hint if a snapshot exists for this game
+ idbGet(`state.${base}`).then((s) => s || idbGet(`auto.${base}`)).then((s) => {
+  if (s) flash(`running ${name} — press F8 to resume`);
+ }).catch(() => {});
 }
 
 overlay.addEventListener('click', () => fileInput.click());
