@@ -1,5 +1,5 @@
 471982a5	Battle Lode Runner (Japan) (En).pce
-0f857861	Battle Royale (USA).pce
+2068b7bd	Battle Royale (USA).pce
 71973ed9	Bloody Wolf (USA).pce
 8f9b2ea1	Devil's Crush (USA).pce
 aedf33ed	Down Load (Japan).pce
@@ -11,4 +11,4 @@ da69c60d	Neutopia (USA).pce
 2a71f445	Ninja Spirit (USA).pce
 dc7fd519	R-Type (USA).pce
 78bd246d	Street Fighter II' - Champion Edition (Japan).pce
-d9efda7d	Takeda Shingen (Japan).pce
+b7f71f0d	Takeda Shingen (Japan).pce

@@ -37,13 +37,13 @@
 <body>
 <header>
  <h1>ot<span>to</span></h1>
- <div class="tag">an idealized 8-bit console &middot; PC&nbsp;Engine heart</div>
+ <div class="tag">the ultimate 8-bit console &middot; supergrafx heart</div>
 </header>
 
 <div id="stage">
  <canvas id="screen" width="1024" height="768"></canvas>
  <div id="overlay">
-  <div><b>Drop a .pce ROM here</b> or click to choose a file</div>
+  <div><b>Drop a .pce or .sgx ROM here</b> or click to choose a file</div>
   <div class="keys">
    <kbd>&larr;&uarr;&darr;&rarr;</kbd> d-pad &nbsp; <kbd>X</kbd> I &nbsp; <kbd>Z</kbd> II &nbsp;
    <kbd>Shift</kbd> Select &nbsp; <kbd>Enter</kbd> Run
@@ -52,7 +52,7 @@
    <kbd>A</kbd><kbd>S</kbd><kbd>D</kbd><kbd>F</kbd> III&ndash;VI &nbsp; <kbd>M</kbd> 2/6-button switch
   </div>
  </div>
- <input type="file" id="file" accept=".pce">
+ <input type="file" id="file" accept=".pce,.sgx">
 </div>
 <div id="status">loading core&hellip;</div>
 
@@ -340,11 +340,6 @@ function tick() {
 /* ============================ ROM loading ============================ */
 
 async function loadROM(buf, name) {
- if (/\.sgx$/i.test(name)) {
-  statusEl.textContent = 'otto is a Duo-RX descendant — SuperGrafx games are not part of this console';
-  return;
- }
-
  if (!actx) await audioInit();
  await actx.resume();
  if (audioSent < actx.currentTime) audioSent = actx.currentTime;

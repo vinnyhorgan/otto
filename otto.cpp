@@ -91,7 +91,9 @@ static const std::map<std::string, std::string>& SettingsTable()
   { "pce.mouse_sensitivity",   "0.50" },
   { "pce.disable_softreset",   "0" },
   { "pce.disable_bram_hucard", "0" },
-  { "pce.forcesgx",            "0" },
+  // otto IS a SuperGrafx (see SPEC.md): dual VDC + VPC + 32KB work RAM,
+  // always, for every cart. base-PCE software runs as it did on real SGX.
+  { "pce.forcesgx",            "1" },
   { "pce.nospritelimit",       "0" },
   { "pce.input.multitap",      "1" },
   { "pce.arcadecard",          "1" },
