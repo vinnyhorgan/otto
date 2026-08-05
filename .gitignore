@@ -1,1 +1,4 @@
 /mednafen/
+/build/
+/web/otto.js
+/web/otto.wasm

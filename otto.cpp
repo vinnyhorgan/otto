@@ -1,0 +1,589 @@
+/*
+ otto.cpp — Otto runtime, phase 1.
+
+ This is the single hand-written source file of Otto. Everything under
+ core/mednafen/ is UNMODIFIED mednafen 1.32.1 source (the accuracy-focused
+ "pce" module and the framework files it needs). This file provides:
+
+   1. A shim implementing the small slice of the mednafen framework the PCE
+      core links against (settings, paths, logging, cheat/savestate stubs).
+   2. Stubs for the CD-ROM subsystem (phase 1 is HuCard-only).
+   3. The Otto core wrapper: load a ROM from memory, run one frame, expose
+      framebuffer / audio / input as flat buffers.
+   4. A native headless harness (main): run N frames, dump PPM frames + WAV.
+   5. The Emscripten C API for the browser runtime.
+*/
+
+// mednafen headers must come before any standard headers (types.h include-order rule)
+#include <mednafen/mednafen.h>
+#include <mednafen/general.h>
+#include <mednafen/state.h>
+#include <mednafen/mempatcher.h>
+#include <mednafen/player.h>
+#include <mednafen/video.h>
+#include <mednafen/MemoryStream.h>
+#include <mednafen/FileStream.h>
+#include <mednafen/cdrom/CDInterface.h>
+#include <mednafen/cdrom/scsicd.h>
+#include <mednafen/hw_sound/pce_psg/pce_psg.h>
+#include <mednafen/pce/pce.h>
+#include <mednafen/pce/pcecd.h>
+
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
+
+using namespace Mednafen;
+
+// ============================================================================
+// 1. Framework shim
+// ============================================================================
+
+namespace Mednafen
+{
+
+NativeVFS NVFS;
+MDFNGI* MDFNGameInfo = nullptr;
+
+// ---- logging --------------------------------------------------------------
+
+void MDFN_printf(const char* format, ...) noexcept
+{
+ va_list ap;
+ va_start(ap, format);
+ vfprintf(stdout, format, ap);
+ va_end(ap);
+}
+
+void MDFN_indent(int indent)
+{
+}
+
+void MDFN_Notify(MDFN_NoticeType t, const char* format, ...) noexcept
+{
+ va_list ap;
+ va_start(ap, format);
+ fprintf(stderr, "[otto notice %d] ", (int)t);
+ vfprintf(stderr, format, ap);
+ fprintf(stderr, "\n");
+ va_end(ap);
+}
+
+// ---- settings -------------------------------------------------------------
+// Defaults lifted from the PCESettings table in core/mednafen/pce/pce.cpp.
+// Unknown keys abort loudly so we notice new dependencies instead of
+// silently misconfiguring the core.
+
+static const std::map<std::string, std::string>& SettingsTable()
+{
+ static const std::map<std::string, std::string> tbl =
+ {
+  { "pce.slstart",             "4" },
+  { "pce.slend",               "235" },
+  { "pce.h_overscan",          "0" },
+  { "pce.mouse_sensitivity",   "0.50" },
+  { "pce.disable_softreset",   "0" },
+  { "pce.disable_bram_cd",     "0" },
+  { "pce.disable_bram_hucard", "0" },
+  { "pce.forcesgx",            "0" },
+  { "pce.nospritelimit",       "0" },
+  { "pce.input.multitap",      "1" },
+  { "pce.arcadecard",          "1" },
+  { "pce.cdbios",              "syscard3.pce" },
+  { "pce.gecdbios",            "gecard.pce" },
+  { "pce.cdpsgvolume",         "100" },
+  { "pce.cddavolume",          "100" },
+  { "pce.adpcmvolume",         "100" },
+  { "pce.adpcmextraprec",      "0" },
+  { "pce.resamp_quality",      "3" },
+  { "pce.resamp_rate_error",   "0.0000009" },
+  { "pce.vramsize",            "32768" },
+ };
+ return tbl;
+}
+
+static std::string GetSettingRaw(const char* name)
+{
+ auto it = SettingsTable().find(name);
+ if(it == SettingsTable().end())
+ {
+  fprintf(stderr, "[otto] FATAL: core requested unknown setting \"%s\"\n", name);
+  abort();
+ }
+ return it->second;
+}
+
+uint64 MDFN_GetSettingUI(const char* name) { return strtoull(GetSettingRaw(name).c_str(), nullptr, 0); }
+int64 MDFN_GetSettingI(const char* name)
+{
+ // pce.psgrevision is an enum setting whose default, "match", selects the
+ // PSG die revision from the detected system type inside the core.
+ if(!strcmp(name, "pce.psgrevision"))
+  return PCE_PSG::_REVISION_COUNT;
+ return strtoll(GetSettingRaw(name).c_str(), nullptr, 0);
+}
+double MDFN_GetSettingF(const char* name) { return strtod(GetSettingRaw(name).c_str(), nullptr); }
+bool MDFN_GetSettingB(const char* name) { return strtoull(GetSettingRaw(name).c_str(), nullptr, 0) != 0; }
+std::string MDFN_GetSettingS(const char* name) { return GetSettingRaw(name); }
+
+uint64 MDFN_GetSettingUI(const std::string& name) { return MDFN_GetSettingUI(name.c_str()); }
+int64 MDFN_GetSettingI(const std::string& name) { return MDFN_GetSettingI(name.c_str()); }
+double MDFN_GetSettingF(const std::string& name) { return MDFN_GetSettingF(name.c_str()); }
+bool MDFN_GetSettingB(const std::string& name) { return MDFN_GetSettingB(name.c_str()); }
+std::string MDFN_GetSettingS(const std::string& name) { return MDFN_GetSettingS(name.c_str()); }
+
+// ---- paths / NV file dumping ----------------------------------------------
+// All battery-backed saves land in the current directory (browser: MEMFS,
+// mirrored to IndexedDB by the JS side later) as <rombase>.<ext>.
+
+static std::string otto_fbase = "otto";
+
+std::string MDFN_MakeFName(MakeFName_Type type, int id1, const char* cd1)
+{
+ switch(type)
+ {
+  case MDFNMKF_SAV:
+	return otto_fbase + "." + (cd1 ? cd1 : "sav");
+
+  case MDFNMKF_FIRMWARE:	// CD BIOS — phase 1 is HuCard-only.
+	return cd1 ? std::string(cd1) : std::string("");
+
+  default:
+	return otto_fbase + ".dat";
+ }
+}
+
+bool MDFN_DumpToFile(const std::string& path, const void* data, const uint64 length, bool throw_on_error)
+{
+ try
+ {
+  FileStream fp(path, FileStream::MODE_WRITE_INPLACE);
+  fp.write(data, length);
+  fp.truncate(fp.tell());
+  fp.close();
+ }
+ catch(std::exception& e)
+ {
+  if(throw_on_error)
+   throw;
+  fprintf(stderr, "[otto] save dump failed: %s\n", e.what());
+  return false;
+ }
+ return true;
+}
+
+bool MDFN_DumpToFile(const std::string& path, const std::vector<PtrLengthPair>& pearpairs, bool throw_on_error)
+{
+ try
+ {
+  FileStream fp(path, FileStream::MODE_WRITE_INPLACE);
+  for(auto const& plp : pearpairs)
+   fp.write(plp.GetData(), plp.GetLength());
+  fp.truncate(fp.tell());
+  fp.close();
+ }
+ catch(std::exception& e)
+ {
+  if(throw_on_error)
+   throw;
+  fprintf(stderr, "[otto] save dump failed: %s\n", e.what());
+  return false;
+ }
+ return true;
+}
+
+// ---- save states (stubbed for phase 1) ------------------------------------
+
+bool MDFNSS_StateAction(StateMem* sm, const unsigned load, const bool data_only, const SFORMAT* sf, const char* name, const bool optional) noexcept
+{
+ return true;
+}
+
+// ---- driver-side output ----------------------------------------------------
+
+void MDFND_OutputNotice(MDFN_NoticeType t, const char* s) noexcept
+{
+ fprintf(stderr, "[otto notice %d] %s\n", (int)t, s);
+}
+
+// ---- CD-ROM framework pieces referenced by pce.cpp's (unused) CD load path --
+
+uint8 CDInterface::ReadSectors(uint8* buf, int32 lba, uint32 sector_count)
+{
+ return 0;
+}
+
+void SCSICD_SetDisc(bool tray_open, CDInterface* cdif, bool no_emu_side_effects)
+{
+}
+
+MDFNFILE::MDFNFILE(VirtualFS* vfs, const std::string& path, const std::vector<FileExtensionSpecStruct>& known_ext, const char* purpose, int* monocomp_double_ext)
+{
+ throw MDFN_Error(0, "CD-ROM support is not in Otto yet (phase 1 is HuCard-only).");
+}
+
+MDFNFILE::~MDFNFILE()
+{
+}
+
+// ---- cheats (stubbed) ------------------------------------------------------
+
+std::vector<SUBCHEAT> SubCheats[8];
+bool SubCheatsOn = false;
+
+void MDFNMP_Init(uint32 ps, uint32 numpages) { }
+void MDFNMP_AddRAM(uint32 size, uint32 address, uint8* RAM, bool use_in_search) { }
+void MDFNMP_RegSearchable(uint32 addr, uint32 size) { }
+void MDFNMP_Kill(void) { }
+void MDFNMP_InstallReadPatches(void) { }
+void MDFNMP_RemoveReadPatches(void) { }
+void MDFNMP_ApplyPeriodicCheats(void) { }
+
+// ---- mid-frame sync (no-op: Otto polls input once per frame for now) -------
+
+void MDFN_MidSync(EmulateSpecStruct* espec, const unsigned flags)
+{
+}
+
+void MDFN_MidLineUpdate(EmulateSpecStruct* espec, int y)
+{
+}
+
+// ---- HES player screen (stubbed; Otto loads HuCards, not HES rips) ---------
+
+void Player_Init(int tsongs, const std::string& album, const std::string& artist, const std::string& copyright, const std::vector<std::string>& snames, bool override_gi)
+{
+}
+
+void Player_Draw(MDFN_Surface* surface, MDFN_Rect* dr, int CurrentSong, int16* samples, int32 sampcount)
+{
+}
+
+}	// namespace Mednafen
+
+// ============================================================================
+// 2. CD-ROM subsystem stubs (HuCard-only phase 1; PCE_IsCD stays false)
+// ============================================================================
+
+namespace MDFN_IEN_PCE
+{
+
+static const int32 CD_EVENT_NEVER = 0x40000000;
+
+uint32 PCECD_GetRegister(const unsigned int id, char* special, const uint32 special_len) { return 0; }
+void PCECD_SetRegister(const unsigned int id, const uint32 value) { }
+int32 PCECD_Run(uint32 in_timestamp) { return CD_EVENT_NEVER; }
+void PCECD_ResetTS(uint32 ts_base) { }
+void PCECD_ProcessADPCMBuffer(const uint32 rsc) { }
+void PCECD_Init(const PCECD_Settings* settings, void (*irqcb)(bool), double master_clock, int32* adbuf, int32* hrbuf_l, int32* hrbuf_r) { }
+bool PCECD_SetSettings(const PCECD_Settings* settings) { return false; }
+void PCECD_Close(void) { }
+int32 PCECD_Power(uint32 timestamp) { return CD_EVENT_NEVER; }
+uint8 PCECD_Read(uint32 timestamp, uint32 A, int32& next_event, const bool PeekMode) { next_event = CD_EVENT_NEVER; return 0xFF; }
+int32 PCECD_Write(uint32 timestamp, uint32 A, uint8 data) { return CD_EVENT_NEVER; }
+bool PCECD_IsBRAMEnabled(void) { return false; }
+void PCECD_StateAction(StateMem* sm, const unsigned load, const bool data_only) { }
+void ADPCM_PeekRAM(uint32 Address, uint32 Length, uint8* Buffer) { }
+void ADPCM_PokeRAM(uint32 Address, uint32 Length, const uint8* Buffer) { }
+
+}	// namespace MDFN_IEN_PCE
+
+// ============================================================================
+// 3. Otto core wrapper
+// ============================================================================
+
+// pce.cpp defines EmulatedPCE at global scope (with `using namespace Mednafen` active).
+MDFN_HIDE extern const Mednafen::MDFNGI EmulatedPCE;
+
+// OwlResampler's runtime CPU dispatch; 0 = scalar paths everywhere, which keeps
+// native and wasm builds bit-identical (our cross-build determinism oracle).
+extern "C" int cputest_get_flags(void) { return 0; }
+
+namespace Otto
+{
+
+enum { SOUND_BUF_MAX = 65536 };
+
+static std::unique_ptr<MDFNGI> GameInfo;	// mutable copy; Load() writes fps/nominal dims into it
+static std::unique_ptr<MDFN_Surface> Surface;
+static std::vector<int32> LineWidths;
+static std::vector<int16> SoundBuf;
+static uint8 InputBuf[5][2];		// 5 ports x 2 bytes (gamepad bitfield)
+static double SoundRate = 48000.0;
+static bool Loaded = false;
+static bool FormatSet = false;
+
+static EmulateSpecStruct Espec;
+
+// Gamepad bit order (must match PCE_GamepadIDII in pce/input/gamepad.cpp):
+//  0:I 1:II 2:Select 3:Run 4:Up 5:Right 6:Down 7:Left 8:III 9:IV 10:V 11:VI 12:mode(6-button)
+
+static bool LoadROM(const uint8* data, size_t size, const char* fbase_hint)
+{
+ try
+ {
+  if(Loaded)
+  {
+   if(GameInfo->CloseGame)
+    GameInfo->CloseGame();
+   Loaded = false;
+  }
+
+  otto_fbase = fbase_hint ? fbase_hint : "otto";
+
+  std::unique_ptr<MemoryStream> ms(new MemoryStream(size, true));
+  memcpy(ms->map(), data, size);
+
+  GameInfo.reset(new MDFNGI(EmulatedPCE));
+  MDFNGameInfo = GameInfo.get();
+
+  GameFile gf =
+  {
+   &NVFS,		// vfs
+   ".",			// dir
+   otto_fbase + ".pce",	// orig_fname
+   ms.get(),		// stream
+   "pce",		// ext
+   otto_fbase,		// fbase
+   { &NVFS, ".", otto_fbase }	// outside
+  };
+
+  GameInfo->Load(&gf);
+
+  // Fixed pixel format: RGBA byte order in memory (little-endian ABGR32),
+  // which uploads straight into a canvas/WebGL texture. Geometry comes from
+  // the core's own MDFNGI (pce: 1365x270 — full dot-clock resolution).
+  Surface.reset(new MDFN_Surface(nullptr, EmulatedPCE.fb_width, EmulatedPCE.fb_height, EmulatedPCE.fb_width, MDFN_PixelFormat::ABGR32_8888));
+  LineWidths.assign(EmulatedPCE.fb_height, 0);
+  SoundBuf.assign(SOUND_BUF_MAX * 2, 0);
+  memset(InputBuf, 0, sizeof(InputBuf));
+
+  GameInfo->SetInput(0, "gamepad", InputBuf[0]);
+  GameInfo->SetInput(1, "gamepad", InputBuf[1]);
+
+  FormatSet = false;
+  Loaded = true;
+ }
+ catch(std::exception& e)
+ {
+  fprintf(stderr, "[otto] load failed: %s\n", e.what());
+  return false;
+ }
+ return true;
+}
+
+static void RunFrame(uint32 buttons, bool skip)
+{
+ if(!Loaded)
+  return;
+
+ InputBuf[0][0] = buttons & 0xFF;
+ InputBuf[0][1] = (buttons >> 8) & 0x1F;
+
+ Espec = EmulateSpecStruct();
+ Espec.surface = Surface.get();
+ Espec.LineWidths = LineWidths.data();
+ Espec.skip = skip;
+ Espec.SoundBuf = SoundBuf.data();
+ Espec.SoundBufMaxSize = SOUND_BUF_MAX;
+ Espec.SoundRate = SoundRate;
+ Espec.VideoFormatChanged = !FormatSet;
+ Espec.SoundFormatChanged = !FormatSet;
+ FormatSet = true;
+
+ GameInfo->Emulate(&Espec);
+}
+
+static void CloseROM(void)
+{
+ if(Loaded && GameInfo->CloseGame)
+  GameInfo->CloseGame();	// flushes BRAM/backup memory to the VFS
+ Loaded = false;
+}
+
+}	// namespace Otto
+
+// ============================================================================
+// 4. Native headless harness
+// ============================================================================
+
+#ifndef __EMSCRIPTEN__
+
+static void WritePPM(const char* path, const Mednafen::EmulateSpecStruct& es)
+{
+ // Lines can have different widths (the PCE switches dot clock mid-frame),
+ // so scale every line to a fixed 1024px with nearest sampling.
+ const int OUT_W = 1024;
+ const auto& dr = es.DisplayRect;
+
+ FILE* fp = fopen(path, "wb");
+ if(!fp)
+  return;
+ fprintf(fp, "P6\n%d %d\n255\n", OUT_W, dr.h);
+
+ std::vector<uint8> row(OUT_W * 3);
+ for(int y = dr.y; y < dr.y + dr.h; y++)
+ {
+  const int lw = (es.LineWidths[y] > 0) ? es.LineWidths[y] : dr.w;
+  const uint32* src = es.surface->pixels + y * es.surface->pitchinpix + dr.x;
+
+  for(int x = 0; x < OUT_W; x++)
+  {
+   const uint32 px = src[(uint64)x * lw / OUT_W];
+   row[x * 3 + 0] = px & 0xFF;		// R (ABGR32: R in low byte)
+   row[x * 3 + 1] = (px >> 8) & 0xFF;	// G
+   row[x * 3 + 2] = (px >> 16) & 0xFF;	// B
+  }
+  fwrite(row.data(), 1, row.size(), fp);
+ }
+ fclose(fp);
+}
+
+static void WriteWAV(const char* path, const std::vector<int16>& samples, uint32 rate)
+{
+ FILE* fp = fopen(path, "wb");
+ if(!fp)
+  return;
+
+ const uint32 data_size = (uint32)(samples.size() * sizeof(int16));
+ const uint32 riff_size = 36 + data_size;
+ const uint16 channels = 2, bits = 16;
+ const uint32 byte_rate = rate * channels * (bits / 8);
+ const uint16 block_align = channels * (bits / 8);
+ const uint16 fmt_pcm = 1;
+ const uint32 fmt_size = 16;
+
+ fwrite("RIFF", 1, 4, fp); fwrite(&riff_size, 4, 1, fp);
+ fwrite("WAVE", 1, 4, fp);
+ fwrite("fmt ", 1, 4, fp); fwrite(&fmt_size, 4, 1, fp);
+ fwrite(&fmt_pcm, 2, 1, fp); fwrite(&channels, 2, 1, fp);
+ fwrite(&rate, 4, 1, fp); fwrite(&byte_rate, 4, 1, fp);
+ fwrite(&block_align, 2, 1, fp); fwrite(&bits, 2, 1, fp);
+ fwrite("data", 1, 4, fp); fwrite(&data_size, 4, 1, fp);
+ fwrite(samples.data(), 1, data_size, fp);
+ fclose(fp);
+}
+
+int main(int argc, char** argv)
+{
+ if(argc < 2)
+ {
+  fprintf(stderr, "usage: %s <rom.pce> [frames=300] [dump_every=60] [outdir=.]\n", argv[0]);
+  return 1;
+ }
+ const char* rom_path = argv[1];
+ const int frames = (argc > 2) ? atoi(argv[2]) : 300;
+ const int dump_every = (argc > 3) ? atoi(argv[3]) : 60;
+ const std::string outdir = (argc > 4) ? argv[4] : ".";
+
+ std::vector<uint8> rom;
+ {
+  FILE* fp = fopen(rom_path, "rb");
+  if(!fp)
+  {
+   fprintf(stderr, "cannot open %s\n", rom_path);
+   return 1;
+  }
+  fseek(fp, 0, SEEK_END);
+  rom.resize(ftell(fp));
+  fseek(fp, 0, SEEK_SET);
+  if(fread(rom.data(), 1, rom.size(), fp) != rom.size())
+  {
+   fprintf(stderr, "short read on %s\n", rom_path);
+   fclose(fp);
+   return 1;
+  }
+  fclose(fp);
+ }
+
+ if(!Otto::LoadROM(rom.data(), rom.size(), "testrom"))
+  return 1;
+
+ std::vector<int16> all_audio;
+ uint64 total_cycles = 0;
+
+ for(int f = 0; f < frames; f++)
+ {
+  Otto::RunFrame(0, false);
+  total_cycles += Otto::Espec.MasterCycles;
+
+  all_audio.insert(all_audio.end(), Otto::SoundBuf.begin(), Otto::SoundBuf.begin() + Otto::Espec.SoundBufSize * 2);
+
+  if(dump_every > 0 && (f % dump_every) == 0)
+  {
+   char path[1024];
+   snprintf(path, sizeof(path), "%s/frame_%05d.ppm", outdir.c_str(), f);
+   WritePPM(path, Otto::Espec);
+  }
+ }
+
+ const auto& dr = Otto::Espec.DisplayRect;
+
+ // FNV-1a over the visible region (per-line widths): the cross-build
+ // determinism oracle. The wasm build must produce this exact hash for the
+ // same ROM + frame count.
+ {
+  uint32 h = 2166136261u;
+  for(int y = dr.y; y < dr.y + dr.h; y++)
+  {
+   const int lw = (Otto::Espec.LineWidths[y] > 0) ? Otto::Espec.LineWidths[y] : dr.w;
+   const uint8* p = (const uint8*)(Otto::Surface->pixels + (size_t)y * Otto::Surface->pitchinpix + dr.x);
+   for(int i = 0; i < lw * 4; i++)
+    h = (h ^ p[i]) * 16777619u;
+  }
+  printf("\n[otto] framebuffer fnv1a: %08x\n", h);
+ }
+
+ printf("[otto] ran %d frames, %llu master cycles (%.2f fps nominal)\n", frames, (unsigned long long)total_cycles, (double)Otto::GameInfo->fps / 65536 / 256);
+ printf("[otto] DisplayRect: x=%d y=%d w=%d h=%d, first LineWidth=%d, sound frames/emuframe=%d\n", dr.x, dr.y, dr.w, dr.h, Otto::Espec.LineWidths[dr.y], Otto::Espec.SoundBufSize);
+
+ WriteWAV((outdir + "/audio.wav").c_str(), all_audio, (uint32)Otto::SoundRate);
+ Otto::CloseROM();
+ return 0;
+}
+
+#endif	// !__EMSCRIPTEN__
+
+// ============================================================================
+// 5. Emscripten C API
+// ============================================================================
+
+#ifdef __EMSCRIPTEN__
+
+extern "C"
+{
+
+EMSCRIPTEN_KEEPALIVE int otto_load_rom(const uint8_t* data, int size, double sound_rate)
+{
+ Otto::SoundRate = sound_rate;
+ return Otto::LoadROM(data, (size_t)size, "otto") ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE void otto_run_frame(uint32_t buttons, int skip)
+{
+ Otto::RunFrame(buttons, skip != 0);
+}
+
+EMSCRIPTEN_KEEPALIVE void otto_close(void) { Otto::CloseROM(); }
+
+// framebuffer access
+EMSCRIPTEN_KEEPALIVE uint8_t* otto_fb_ptr(void) { return (uint8_t*)Otto::Surface->pixels; }
+EMSCRIPTEN_KEEPALIVE int otto_fb_pitch(void) { return (int)Otto::Surface->pitchinpix * 4; }
+EMSCRIPTEN_KEEPALIVE int otto_display_x(void) { return Otto::Espec.DisplayRect.x; }
+EMSCRIPTEN_KEEPALIVE int otto_display_y(void) { return Otto::Espec.DisplayRect.y; }
+EMSCRIPTEN_KEEPALIVE int otto_display_w(void) { return Otto::Espec.DisplayRect.w; }
+EMSCRIPTEN_KEEPALIVE int otto_display_h(void) { return Otto::Espec.DisplayRect.h; }
+EMSCRIPTEN_KEEPALIVE int32_t* otto_linewidths_ptr(void) { return Otto::LineWidths.data(); }
+
+// audio access
+EMSCRIPTEN_KEEPALIVE int16_t* otto_sound_ptr(void) { return Otto::SoundBuf.data(); }
+EMSCRIPTEN_KEEPALIVE int otto_sound_frames(void) { return Otto::Espec.SoundBufSize; }
+
+}	// extern "C"
+
+#endif	// __EMSCRIPTEN__

@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>otto</title>
+<style>
+ :root { color-scheme: dark; }
+ * { box-sizing: border-box; }
+ body {
+  margin: 0; min-height: 100vh; display: flex; flex-direction: column; align-items: center;
+  background: #16161a; color: #e8e8e8; font: 15px/1.5 ui-monospace, "Cascadia Mono", Menlo, monospace;
+ }
+ header { margin: 28px 0 6px; text-align: center; }
+ h1 { margin: 0; font-size: 40px; letter-spacing: 0.35em; font-weight: 700; color: #ff8c3b; }
+ h1 span { color: #4cc9f0; }
+ .tag { color: #888; font-size: 13px; }
+ #stage {
+  margin: 18px 0 8px; position: relative; width: min(92vw, 900px); aspect-ratio: 4 / 3;
+  background: #000; border: 1px solid #333; border-radius: 6px; overflow: hidden;
+ }
+ canvas { width: 100%; height: 100%; display: block; image-rendering: pixelated; }
+ #overlay {
+  position: absolute; inset: 0; display: flex; flex-direction: column; gap: 10px;
+  align-items: center; justify-content: center; background: rgba(10,10,14,0.85);
+  cursor: pointer; text-align: center; padding: 20px;
+ }
+ #overlay.drag { outline: 3px dashed #ff8c3b; outline-offset: -12px; }
+ #overlay.hidden { display: none; }
+ #overlay b { color: #ff8c3b; }
+ #status { color: #777; font-size: 13px; min-height: 20px; margin-bottom: 24px; }
+ kbd { background: #26262c; border: 1px solid #3a3a42; border-radius: 4px; padding: 0 6px; font: inherit; }
+ .keys { font-size: 13px; color: #999; margin-bottom: 8px; }
+ input[type=file] { display: none; }
+</style>
+</head>
+<body>
+<header>
+ <h1>ot<span>to</span></h1>
+ <div class="tag">an idealized 8-bit console &middot; PC&nbsp;Engine heart</div>
+</header>
+
+<div id="stage">
+ <canvas id="screen" width="1024" height="768"></canvas>
+ <div id="overlay">
+  <div><b>Drop a .pce ROM here</b> or click to choose a file</div>
+  <div class="keys">
+   <kbd>&larr;&uarr;&darr;&rarr;</kbd> d-pad &nbsp; <kbd>X</kbd> I &nbsp; <kbd>Z</kbd> II &nbsp;
+   <kbd>Shift</kbd> Select &nbsp; <kbd>Enter</kbd> Run
+  </div>
+ </div>
+ <input type="file" id="file" accept=".pce">
+</div>
+<div id="status">loading core&hellip;</div>
+
+<script src="otto.js"></script>
+<script>
+'use strict';
+
+/* ========================== emulator module ========================== */
+
+let M = null;                    // emscripten module
+let romLoaded = false;
+let buttons = 0;
+
+const AUDIO_TARGET = 0.10;       // seconds of buffered audio to maintain
+const MAX_FRAMES_PER_TICK = 5;
+
+const statusEl = document.getElementById('status');
+const overlay = document.getElementById('overlay');
+const fileInput = document.getElementById('file');
+
+/* ============================ video (WebGL2) ========================= */
+/* The PCE switches dot clock mid-frame, so each scanline can have its own
+   width (LineWidths[]). The fragment shader samples every output line at
+   that line's own horizontal resolution. */
+
+const canvas = document.getElementById('screen');
+const gl = canvas.getContext('webgl2', { antialias: false });
+
+const VS = `#version 300 es
+ out vec2 uv;
+ void main() {
+  // fullscreen triangle: clip pos = p*2-1, so uv == p spans [0,1] on screen
+  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+  uv = p;
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+ }`;
+
+const FS = `#version 300 es
+ precision highp float; precision highp int;
+ uniform sampler2D fb;
+ uniform highp isampler2D lw;
+ uniform ivec4 dr;               // DisplayRect: x, y, width, height
+ in vec2 uv;
+ out vec4 col;
+ void main() {
+  int y = dr.y + min(int((1.0 - uv.y) * float(dr.w)), dr.w - 1);   // dr.w = height
+  int lww = texelFetch(lw, ivec2(y, 0), 0).r;                      // this line's own width
+  if (lww <= 0) lww = dr.z;
+  int x = dr.x + min(int(uv.x * float(lww)), lww - 1);
+  col = vec4(texelFetch(fb, ivec2(x, y), 0).rgb, 1.0);
+ }`;
+
+let prog, fbTex, lwTex, drLoc;
+let FBW = 0, FBH = 0;
+
+function glInit(fbw, fbh) {
+ FBW = fbw; FBH = fbh;
+ const mk = (type, src) => {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+ };
+ prog = gl.createProgram();
+ gl.attachShader(prog, mk(gl.VERTEX_SHADER, VS));
+ gl.attachShader(prog, mk(gl.FRAGMENT_SHADER, FS));
+ gl.linkProgram(prog);
+ if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+ gl.useProgram(prog);
+
+ fbTex = gl.createTexture();
+ gl.activeTexture(gl.TEXTURE0);
+ gl.bindTexture(gl.TEXTURE_2D, fbTex);
+ gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, fbw, fbh);
+ gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+ gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+ gl.uniform1i(gl.getUniformLocation(prog, 'fb'), 0);
+
+ lwTex = gl.createTexture();
+ gl.activeTexture(gl.TEXTURE1);
+ gl.bindTexture(gl.TEXTURE_2D, lwTex);
+ gl.texStorage2D(gl.TEXTURE_2D, 1, gl.R32I, fbh, 1);
+ gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+ gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+ gl.uniform1i(gl.getUniformLocation(prog, 'lw'), 1);
+
+ drLoc = gl.getUniformLocation(prog, 'dr');
+ gl.bindVertexArray(gl.createVertexArray());
+}
+
+function present() {
+ const fbPtr = M._otto_fb_ptr();
+ const lwPtr = M._otto_linewidths_ptr();
+ const dx = M._otto_display_x(), dy = M._otto_display_y();
+ const dw = M._otto_display_w(), dh = M._otto_display_h();
+
+ gl.activeTexture(gl.TEXTURE0);
+ gl.bindTexture(gl.TEXTURE_2D, fbTex);
+ gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+ gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, FBW, FBH, gl.RGBA, gl.UNSIGNED_BYTE,
+                  new Uint8Array(M.HEAPU8.buffer, fbPtr, FBW * FBH * 4));
+ gl.activeTexture(gl.TEXTURE1);
+ gl.bindTexture(gl.TEXTURE_2D, lwTex);
+ gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, FBH, 1, gl.RED_INTEGER, gl.INT,
+                  new Int32Array(M.HEAPU8.buffer, lwPtr, FBH));
+
+ gl.uniform4i(drLoc, dx, dy, dw, dh);
+ gl.viewport(0, 0, canvas.width, canvas.height);
+ gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+/* ============================== audio ================================ */
+/* AudioWorklet with a ring buffer; the main thread posts Float32 chunks.
+   Emulation is paced by buffer fill level (audio-driven), so video vsync
+   drift never causes pitch bends or long-term desync. */
+
+let actx = null, workletNode = null;
+let audioSent = 0;               // total seconds of audio queued so far
+const WORKLET_SRC = `
+class OttoSink extends AudioWorkletProcessor {
+ constructor() {
+  super();
+  this.cap = 48000 * 2;          // 1s stereo (in frames per channel: 48000)
+  this.L = new Float32Array(48000);
+  this.R = new Float32Array(48000);
+  this.rd = 0; this.wr = 0; this.count = 0;
+  this.port.onmessage = (e) => {
+   const { l, r } = e.data;
+   for (let i = 0; i < l.length; i++) {
+    if (this.count >= 48000) break;       // overflow: drop
+    this.L[this.wr] = l[i]; this.R[this.wr] = r[i];
+    this.wr = (this.wr + 1) % 48000; this.count++;
+   }
+  };
+ }
+ process(inputs, outputs) {
+  const out = outputs[0];
+  const n = out[0].length;
+  for (let i = 0; i < n; i++) {
+   if (this.count > 0) {
+    out[0][i] = this.L[this.rd];
+    out[1] ? out[1][i] = this.R[this.rd] : 0;
+    this.rd = (this.rd + 1) % 48000; this.count--;
+   } else {
+    out[0][i] = 0; if (out[1]) out[1][i] = 0;
+   }
+  }
+  return true;
+ }
+}
+registerProcessor('otto-sink', OttoSink);
+`;
+
+async function audioInit() {
+ actx = new AudioContext({ sampleRate: 48000 });
+ const url = URL.createObjectURL(new Blob([WORKLET_SRC], { type: 'application/javascript' }));
+ await actx.audioWorklet.addModule(url);
+ workletNode = new AudioWorkletNode(actx, 'otto-sink', { outputChannelCount: [2] });
+ workletNode.connect(actx.destination);
+}
+
+function pushAudio() {
+ const frames = M._otto_sound_frames();
+ if (!frames || !workletNode) return;
+ const ptr = M._otto_sound_ptr();
+ const s16 = new Int16Array(M.HEAPU8.buffer, ptr, frames * 2);
+ const l = new Float32Array(frames), r = new Float32Array(frames);
+ for (let i = 0; i < frames; i++) {
+  l[i] = s16[i * 2] / 32768;
+  r[i] = s16[i * 2 + 1] / 32768;
+ }
+ workletNode.port.postMessage({ l, r }, [l.buffer, r.buffer]);
+ audioSent += frames / 48000;
+}
+
+/* ============================== input ================================ */
+/* PCE gamepad bits: 0:I 1:II 2:Select 3:Run 4:Up 5:Right 6:Down 7:Left */
+
+const KEYMAP = {
+ KeyX: 0, KeyZ: 1, ShiftLeft: 2, ShiftRight: 2, Enter: 3,
+ ArrowUp: 4, ArrowRight: 5, ArrowDown: 6, ArrowLeft: 7,
+};
+addEventListener('keydown', (e) => {
+ if (e.code in KEYMAP) { buttons |= 1 << KEYMAP[e.code]; e.preventDefault(); }
+});
+addEventListener('keyup', (e) => {
+ if (e.code in KEYMAP) { buttons &= ~(1 << KEYMAP[e.code]); e.preventDefault(); }
+});
+
+function pollGamepad() {
+ const gp = navigator.getGamepads && navigator.getGamepads()[0];
+ if (!gp) return 0;
+ let b = 0;
+ const bt = (i) => gp.buttons[i] && gp.buttons[i].pressed;
+ if (bt(0)) b |= 1;               // A -> I
+ if (bt(1) || bt(2)) b |= 2;      // B/X -> II
+ if (bt(8)) b |= 4;               // select
+ if (bt(9)) b |= 8;               // start -> run
+ if (bt(12) || gp.axes[1] < -0.5) b |= 16;
+ if (bt(15) || gp.axes[0] > 0.5) b |= 32;
+ if (bt(13) || gp.axes[1] > 0.5) b |= 64;
+ if (bt(14) || gp.axes[0] < -0.5) b |= 128;
+ return b;
+}
+
+/* ============================ main loop ============================== */
+
+let lastFpsT = 0, framesSince = 0, fps = 0;
+
+function tick() {
+ requestAnimationFrame(tick);
+ if (!romLoaded || !actx) return;
+
+ // audio-driven pacing: top the buffer up to AUDIO_TARGET seconds ahead
+ let ran = 0;
+ while (audioSent - actx.currentTime < AUDIO_TARGET && ran < MAX_FRAMES_PER_TICK) {
+  M._otto_run_frame(buttons | pollGamepad(), 0);
+  pushAudio();
+  ran++; framesSince++;
+ }
+ if (ran > 0) present();
+
+ const now = performance.now();
+ if (now - lastFpsT > 1000) {
+  fps = framesSince * 1000 / (now - lastFpsT);
+  framesSince = 0; lastFpsT = now;
+  statusEl.textContent = `running · ${fps.toFixed(1)} fps · audio buffer ${((audioSent - actx.currentTime) * 1000) | 0} ms`;
+ }
+}
+
+/* ============================ ROM loading ============================ */
+
+async function loadROM(buf, name) {
+ if (!actx) await audioInit();
+ await actx.resume();
+ if (audioSent < actx.currentTime) audioSent = actx.currentTime;
+
+ const bytes = new Uint8Array(buf);
+ const ptr = M._malloc(bytes.length);
+ M.HEAPU8.set(bytes, ptr);
+ const ok = M._otto_load_rom(ptr, bytes.length, 48000);
+ M._free(ptr);
+ if (!ok) { statusEl.textContent = `failed to load ${name}`; return; }
+
+ romLoaded = true;
+ overlay.classList.add('hidden');
+ statusEl.textContent = `running ${name}`;
+}
+
+overlay.addEventListener('click', () => fileInput.click());
+fileInput.addEventListener('change', async () => {
+ if (fileInput.files[0])
+  loadROM(await fileInput.files[0].arrayBuffer(), fileInput.files[0].name);
+});
+addEventListener('dragover', (e) => { e.preventDefault(); overlay.classList.add('drag'); });
+addEventListener('dragleave', () => overlay.classList.remove('drag'));
+addEventListener('drop', async (e) => {
+ e.preventDefault();
+ overlay.classList.remove('drag');
+ const f = e.dataTransfer.files[0];
+ if (f) loadROM(await f.arrayBuffer(), f.name);
+});
+
+/* ============================== boot ================================= */
+
+OttoModule().then((mod) => {
+ M = mod;
+ glInit(1365, 270);              // pce core framebuffer: full dot-clock res
+ statusEl.textContent = 'core ready — waiting for a ROM';
+ requestAnimationFrame(tick);
+
+ // ?rom=<url> — load a ROM straight from a URL (demo links, dev workflow)
+ const romURL = new URLSearchParams(location.search).get('rom');
+ if (romURL) {
+  fetch(romURL)
+   .then((r) => { if (!r.ok) throw new Error(r.status); return r.arrayBuffer(); })
+   .then((b) => loadROM(b, romURL.split('/').pop()))
+   .catch((e) => { statusEl.textContent = `could not fetch ${romURL}: ${e}`; });
+ }
+}).catch((err) => {
+ statusEl.textContent = 'core failed to load: ' + err;
+});
+</script>
+</body>
+</html>
