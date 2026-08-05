@@ -13,7 +13,7 @@ set -e
 cd "$(dirname "$0")"
 
 FRAMES=600
-ROMDIR="roms/games"
+ROMDIR="roms"
 GOLDEN="tests/golden.txt"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT

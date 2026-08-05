@@ -7,7 +7,9 @@
 
    1. A shim implementing the small slice of the mednafen framework the PCE
       core links against (settings, paths, logging, cheat/savestate stubs).
-   2. Stubs for the CD-ROM subsystem (phase 1 is HuCard-only).
+   2. Link-time stubs for mednafen subsystems Otto does not have: otto is a
+      CARTRIDGE-ONLY console by design (no CD drive), but the unmodified
+      core still references those symbols, so they exist as inert stubs.
    3. The Otto core wrapper: load a ROM from memory, run one frame, expose
       framebuffer / audio / input as flat buffers.
    4. A native headless harness (main): run N frames, dump PPM frames + WAV.
@@ -88,18 +90,11 @@ static const std::map<std::string, std::string>& SettingsTable()
   { "pce.h_overscan",          "0" },
   { "pce.mouse_sensitivity",   "0.50" },
   { "pce.disable_softreset",   "0" },
-  { "pce.disable_bram_cd",     "0" },
   { "pce.disable_bram_hucard", "0" },
   { "pce.forcesgx",            "0" },
   { "pce.nospritelimit",       "0" },
   { "pce.input.multitap",      "1" },
   { "pce.arcadecard",          "1" },
-  { "pce.cdbios",              "syscard3.pce" },
-  { "pce.gecdbios",            "gecard.pce" },
-  { "pce.cdpsgvolume",         "100" },
-  { "pce.cddavolume",          "100" },
-  { "pce.adpcmvolume",         "100" },
-  { "pce.adpcmextraprec",      "0" },
   { "pce.resamp_quality",      "3" },
   { "pce.resamp_rate_error",   "0.0000009" },
   { "pce.vramsize",            "32768" },
@@ -150,7 +145,7 @@ std::string MDFN_MakeFName(MakeFName_Type type, int id1, const char* cd1)
   case MDFNMKF_SAV:
 	return otto_fbase + "." + (cd1 ? cd1 : "sav");
 
-  case MDFNMKF_FIRMWARE:	// CD BIOS — phase 1 is HuCard-only.
+  case MDFNMKF_FIRMWARE:	// never reached: otto loads no firmware (cartridge-only)
 	return cd1 ? std::string(cd1) : std::string("");
 
   default:
@@ -211,7 +206,8 @@ void MDFND_OutputNotice(MDFN_NoticeType t, const char* s) noexcept
  fprintf(stderr, "[otto notice %d] %s\n", (int)t, s);
 }
 
-// ---- CD-ROM framework pieces referenced by pce.cpp's (unused) CD load path --
+// ---- inert framework pieces referenced by the core's (unreachable) disc
+// ---- load path; otto is cartridge-only, so these can never execute --------
 
 uint8 CDInterface::ReadSectors(uint8* buf, int32 lba, uint32 sector_count)
 {
@@ -224,7 +220,7 @@ void SCSICD_SetDisc(bool tray_open, CDInterface* cdif, bool no_emu_side_effects)
 
 MDFNFILE::MDFNFILE(VirtualFS* vfs, const std::string& path, const std::vector<FileExtensionSpecStruct>& known_ext, const char* purpose, int* monocomp_double_ext)
 {
- throw MDFN_Error(0, "CD-ROM support is not in Otto yet (phase 1 is HuCard-only).");
+ throw MDFN_Error(0, "otto is a cartridge-only console.");
 }
 
 MDFNFILE::~MDFNFILE()

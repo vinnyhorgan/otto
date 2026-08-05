@@ -33,7 +33,6 @@ core/mednafen/NativeVFS.cpp
 core/mednafen/video/surface.cpp
 core/mednafen/sound/OwlResampler.cpp
 core/mednafen/sound/DSPUtility.cpp
-core/mednafen/sound/okiadpcm.cpp
 core/mednafen/hash/md5.cpp
 core/mednafen/string/string.cpp
 core/mednafen/compress/GZFileStream.cpp
