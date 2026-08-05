@@ -1,6 +1,8 @@
 /mednafen/
+/huc/
 /build/
 /web/otto.js
 /web/otto.wasm
+/web/tools/
 /roms/
 *.sav

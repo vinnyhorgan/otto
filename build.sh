@@ -70,7 +70,25 @@ elif [ "$TARGET" = "web" ]; then
     -sEXPORTED_RUNTIME_METHODS=HEAP8,HEAPU8,HEAP16,HEAP32,HEAPF32,FS,UTF8ToString,stringToNewUTF8 \
     -o web/otto.js otto.cpp $CORE_SRCS build/em_trio*.o
   echo "built: web/otto.js + web/otto.wasm"
+elif [ "$TARGET" = "tools" ]; then
+  # hucc + pceas compiled to wasm, with the hucc include tree preloaded.
+  # These are otto's built-in dev tools: C compiler + assembler in the browser.
+  HUCC_SRCS=""
+  for n in code const data error expr function gen io lex main optimize pragma preproc primary pseudo stmt sym while struct enum initials; do
+    HUCC_SRCS="$HUCC_SRCS huc/src/hucc/$n.c"
+  done
+  PCEAS_SRCS=""
+  for n in main input assemble expr code command macro func proc symbol pcx output crc pce map mml nes atari; do
+    PCEAS_SRCS="$PCEAS_SRCS huc/src/mkit/as/$n.c"
+  done
+  PCEAS_SRCS="$PCEAS_SRCS $(ls huc/src/mkit/as/pngreadwrite/*.c) $(ls huc/src/mkit/as/salvador/*.c)"
+
+  TOOLFLAGS="-O2 -sMODULARIZE -sEXPORTED_RUNTIME_METHODS=callMain,FS,ENV -sINVOKE_RUN=0 -sEXIT_RUNTIME=0 -sALLOW_MEMORY_GROWTH=1 -sENVIRONMENT=web,node --preload-file huc/include/hucc@/include/hucc"
+  mkdir -p web/tools
+  emcc $TOOLFLAGS -sEXPORT_NAME=HuccModule -o web/tools/hucc.js $HUCC_SRCS
+  emcc $TOOLFLAGS -sEXPORT_NAME=PceasModule -Ihuc/src/mkit/as/pngreadwrite -Ihuc/src/mkit/as/salvador -o web/tools/pceas.js $PCEAS_SRCS
+  echo "built: web/tools/{hucc,pceas}.{js,wasm,data}"
 else
-  echo "usage: $0 [native|web]" >&2
+  echo "usage: $0 [native|web|tools]" >&2
   exit 1
 fi
