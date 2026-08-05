@@ -25,11 +25,11 @@ jobs:
           version: 6.0.5
 
       - name: build wasm
-        run: ./build.sh web
+        run: ./build.sh dist
 
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: web
+          path: dist
 
   deploy:
     needs: build

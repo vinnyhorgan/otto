@@ -4,5 +4,6 @@
 /web/otto.js
 /web/otto.wasm
 /web/tools/
+/dist/
 /roms/
 *.sav
