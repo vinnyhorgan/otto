@@ -48,6 +48,9 @@
    <kbd>&larr;&uarr;&darr;&rarr;</kbd> d-pad &nbsp; <kbd>X</kbd> I &nbsp; <kbd>Z</kbd> II &nbsp;
    <kbd>Shift</kbd> Select &nbsp; <kbd>Enter</kbd> Run
   </div>
+  <div class="keys">
+   <kbd>A</kbd><kbd>S</kbd><kbd>D</kbd><kbd>F</kbd> III&ndash;VI &nbsp; <kbd>M</kbd> 2/6-button switch
+  </div>
  </div>
  <input type="file" id="file" accept=".pce">
 </div>
@@ -226,13 +229,25 @@ function pushAudio() {
 }
 
 /* ============================== input ================================ */
-/* PCE gamepad bits: 0:I 1:II 2:Select 3:Run 4:Up 5:Right 6:Down 7:Left */
+/* PCE 6-button pad bits (pce/input/gamepad.cpp order):
+   0:I 1:II 2:Select 3:Run 4:Up 5:Right 6:Down 7:Left
+   8:III 9:IV 10:V 11:VI 12:mode switch (0 = 2-button, 1 = 6-button) */
+
+const MODE6_BIT = 1 << 12;
+let mode6 = false;               // Duo-RX pads have a physical 2/6 switch; M toggles
 
 const KEYMAP = {
  KeyX: 0, KeyZ: 1, ShiftLeft: 2, ShiftRight: 2, Enter: 3,
  ArrowUp: 4, ArrowRight: 5, ArrowDown: 6, ArrowLeft: 7,
+ KeyA: 8, KeyS: 9, KeyD: 10, KeyF: 11,
 };
 addEventListener('keydown', (e) => {
+ if (e.code === 'KeyM' && !e.repeat) {
+  mode6 = !mode6;
+  statusEl.textContent = `pad mode: ${mode6 ? '6-button' : '2-button'}`;
+  e.preventDefault();
+  return;
+ }
  if (e.code in KEYMAP) { buttons |= 1 << KEYMAP[e.code]; e.preventDefault(); }
 });
 addEventListener('keyup', (e) => {
@@ -244,16 +259,58 @@ function pollGamepad() {
  if (!gp) return 0;
  let b = 0;
  const bt = (i) => gp.buttons[i] && gp.buttons[i].pressed;
- if (bt(0)) b |= 1;               // A -> I
- if (bt(1) || bt(2)) b |= 2;      // B/X -> II
- if (bt(8)) b |= 4;               // select
- if (bt(9)) b |= 8;               // start -> run
- if (bt(12) || gp.axes[1] < -0.5) b |= 16;
- if (bt(15) || gp.axes[0] > 0.5) b |= 32;
- if (bt(13) || gp.axes[1] > 0.5) b |= 64;
- if (bt(14) || gp.axes[0] < -0.5) b |= 128;
+ if (bt(0)) b |= 1 << 0;          // A -> I
+ if (bt(1)) b |= 1 << 1;          // B -> II
+ if (bt(2)) b |= 1 << 8;          // X -> III
+ if (bt(3)) b |= 1 << 9;          // Y -> IV
+ if (bt(4)) b |= 1 << 10;         // LB -> V
+ if (bt(5)) b |= 1 << 11;         // RB -> VI
+ if (bt(8)) b |= 1 << 2;          // select
+ if (bt(9)) b |= 1 << 3;          // start -> run
+ if (bt(12) || gp.axes[1] < -0.5) b |= 1 << 4;
+ if (bt(15) || gp.axes[0] > 0.5) b |= 1 << 5;
+ if (bt(13) || gp.axes[1] > 0.5) b |= 1 << 6;
+ if (bt(14) || gp.axes[0] < -0.5) b |= 1 << 7;
  return b;
 }
+
+function inputWord() {
+ return buttons | pollGamepad() | (mode6 ? MODE6_BIT : 0);
+}
+
+/* ========================= BRAM persistence ========================== */
+/* The core reads "<base>.sav" from MEMFS at load and writes it back on
+   CloseGame. We mirror that file to localStorage (2KB, so sync storage is
+   fine and survives pagehide reliably). */
+
+let savBase = null;              // current game's file base (sanitized like otto.cpp)
+
+const savKey = (base) => `otto.bram.${base}`;
+const sanitize = (name) => name.replace(/\.[^.]*$/, '').replace(/[^A-Za-z0-9._-]/g, '_');
+
+function restoreBRAM(base) {
+ const b64 = localStorage.getItem(savKey(base));
+ if (!b64) return;
+ try {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  M.FS.writeFile(`/${base}.sav`, bytes);
+ } catch (e) { console.warn('BRAM restore failed:', e); }
+}
+
+function persistBRAM(base) {
+ if (!base) return;
+ try {
+  const bytes = M.FS.readFile(`/${base}.sav`);
+  localStorage.setItem(savKey(base), btoa(String.fromCharCode(...bytes)));
+ } catch (e) { /* no save file: game never used BRAM */ }
+}
+
+// closing the page closes the game, which flushes BRAM to MEMFS; then mirror it
+addEventListener('pagehide', () => {
+ if (romLoaded) { M._otto_close(); persistBRAM(savBase); }
+});
 
 /* ============================ main loop ============================== */
 
@@ -266,7 +323,7 @@ function tick() {
  // audio-driven pacing: top the buffer up to AUDIO_TARGET seconds ahead
  let ran = 0;
  while (audioSent - actx.currentTime < AUDIO_TARGET && ran < MAX_FRAMES_PER_TICK) {
-  M._otto_run_frame(buttons | pollGamepad(), 0);
+  M._otto_run_frame(inputWord(), 0);
   pushAudio();
   ran++; framesSince++;
  }
@@ -283,16 +340,29 @@ function tick() {
 /* ============================ ROM loading ============================ */
 
 async function loadROM(buf, name) {
+ if (/\.sgx$/i.test(name)) {
+  statusEl.textContent = 'otto is a Duo-RX descendant — SuperGrafx games are not part of this console';
+  return;
+ }
+
  if (!actx) await audioInit();
  await actx.resume();
  if (audioSent < actx.currentTime) audioSent = actx.currentTime;
 
+ const base = sanitize(name);
+ restoreBRAM(base);              // must be in MEMFS before the core loads
+
  const bytes = new Uint8Array(buf);
  const ptr = M._malloc(bytes.length);
  M.HEAPU8.set(bytes, ptr);
- const ok = M._otto_load_rom(ptr, bytes.length, 48000);
+ const namePtr = M.stringToNewUTF8(base);   // extension-stripped: must match the .sav file we restore
+ const ok = M._otto_load_rom(ptr, bytes.length, 48000, namePtr);
+ M._free(namePtr);
  M._free(ptr);
  if (!ok) { statusEl.textContent = `failed to load ${name}`; return; }
+
+ persistBRAM(savBase);           // the load closed the previous game (if any)
+ savBase = base;
 
  romLoaded = true;
  overlay.classList.add('hidden');

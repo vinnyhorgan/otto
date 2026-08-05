@@ -501,7 +501,18 @@ int main(int argc, char** argv)
   fclose(fp);
  }
 
- if(!Otto::LoadROM(rom.data(), rom.size(), "testrom"))
+ // per-game file base = ROM basename without extension
+ std::string fbase = rom_path;
+ {
+  size_t slash = fbase.find_last_of('/');
+  if(slash != std::string::npos)
+   fbase.erase(0, slash + 1);
+  size_t dot = fbase.find_last_of('.');
+  if(dot != std::string::npos && dot > 0)
+   fbase.erase(dot);
+ }
+
+ if(!Otto::LoadROM(rom.data(), rom.size(), fbase.c_str()))
   return 1;
 
  std::vector<int16> all_audio;
@@ -558,10 +569,17 @@ int main(int argc, char** argv)
 extern "C"
 {
 
-EMSCRIPTEN_KEEPALIVE int otto_load_rom(const uint8_t* data, int size, double sound_rate)
+EMSCRIPTEN_KEEPALIVE int otto_load_rom(const uint8_t* data, int size, double sound_rate, const char* name)
 {
+ // name (may be null) becomes the base for per-game files: "<name>.sav" etc.
+ // Sanitized here so the JS side can pass a raw ROM filename.
+ std::string base = (name && *name) ? name : "otto";
+ for(auto& c : base)
+  if(!isalnum((unsigned char)c) && c != '.' && c != '-' && c != '_')
+   c = '_';
+
  Otto::SoundRate = sound_rate;
- return Otto::LoadROM(data, (size_t)size, "otto") ? 1 : 0;
+ return Otto::LoadROM(data, (size_t)size, base.c_str()) ? 1 : 0;
 }
 
 EMSCRIPTEN_KEEPALIVE void otto_run_frame(uint32_t buttons, int skip)

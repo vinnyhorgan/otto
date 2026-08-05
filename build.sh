@@ -65,7 +65,7 @@ elif [ "$TARGET" = "web" ]; then
     -sUSE_ZLIB=1 -sALLOW_MEMORY_GROWTH=0 -sINITIAL_MEMORY=96MB -sSTACK_SIZE=2MB \
     -sMODULARIZE=1 -sEXPORT_NAME=OttoModule -sENVIRONMENT=web,node \
     -sEXPORTED_FUNCTIONS=_malloc,_free \
-    -sEXPORTED_RUNTIME_METHODS=HEAP8,HEAPU8,HEAP16,HEAP32,HEAPF32 \
+    -sEXPORTED_RUNTIME_METHODS=HEAP8,HEAPU8,HEAP16,HEAP32,HEAPF32,FS,UTF8ToString,stringToNewUTF8 \
     -o web/otto.js otto.cpp $CORE_SRCS build/em_trio*.o
   echo "built: web/otto.js + web/otto.wasm"
 else
