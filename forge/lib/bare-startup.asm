@@ -94,8 +94,10 @@ BASE_BANK	=	0
 ;
 
 	.if	USING_NEWPROC			; If the ".proc" trampolines
-__trampolineptr =	$FFF5			; are in MPR7, tell PCEAS to
-	.endif					; put them below the vectors.
+	.ifndef	__trampolineptr			; are in MPR7, tell PCEAS to
+__trampolineptr =	$FFF5			; put them below the vectors.
+	.endif					; (otto: predefine $FFCF to
+	.endif					;  keep the cart header free)
 
 		; Hardware reset and interrupt vectors.
 

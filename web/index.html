@@ -338,33 +338,40 @@ function inputWord() {
  return buttons | pollGamepad() | (mode6 ? MODE6_BIT : 0);
 }
 
-/* ========================= BRAM persistence ========================== */
-/* The core reads "<base>.sav" from MEMFS at load and writes it back on
-   CloseGame. We mirror that file to localStorage (2KB, so sync storage is
-   fine and survives pagehide reliably). */
+/* ==================== BRAM + cart RAM persistence ==================== */
+/* The core reads save files from MEMFS at load and writes them back on
+   CloseGame: "<base>.sav" is the 2KB BRAM, "<base>.mg0"/".mg1" are the
+   cart's nonvolatile CS0/CS1 RAM (otto cart profile, up to 64KB each).
+   We mirror each to localStorage. */
 
 let savBase = null;              // current game's file base (sanitized like otto.cpp)
 
-const savKey = (base) => `otto.bram.${base}`;
+const SAVE_EXTS = ['sav', 'mg0', 'mg1'];
+const savKey = (base, ext) =>
+ ext === 'sav' ? `otto.bram.${base}` : `otto.${ext}.${base}`;
 const sanitize = (name) => name.replace(/\.[^.]*$/, '').replace(/[^A-Za-z0-9._-]/g, '_');
 
 function restoreBRAM(base) {
- const b64 = localStorage.getItem(savKey(base));
- if (!b64) return;
- try {
-  const bin = atob(b64);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  M.FS_writeFile(`/${base}.sav`, bytes);
- } catch (e) { console.warn('BRAM restore failed:', e); }
+ for (const ext of SAVE_EXTS) {
+  const b64 = localStorage.getItem(savKey(base, ext));
+  if (!b64) continue;
+  try {
+   const bin = atob(b64);
+   const bytes = new Uint8Array(bin.length);
+   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+   M.FS_writeFile(`/${base}.${ext}`, bytes);
+  } catch (e) { console.warn(`${ext} restore failed:`, e); }
+ }
 }
 
 function persistBRAM(base) {
  if (!base) return;
- try {
-  const bytes = M.FS_readFile(`/${base}.sav`);
-  localStorage.setItem(savKey(base), btoa(String.fromCharCode(...bytes)));
- } catch (e) { /* no save file: game never used BRAM */ }
+ for (const ext of SAVE_EXTS) {
+  try {
+   const bytes = M.FS_readFile(`/${base}.${ext}`);
+   localStorage.setItem(savKey(base, ext), btoa(String.fromCharCode(...bytes)));
+  } catch (e) { /* file absent: game does not use this memory */ }
+ }
 }
 
 /* ========================== save states ============================== */
