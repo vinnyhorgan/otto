@@ -1,5 +1,11 @@
 #!/bin/bash
-# Otto build script — native headless harness ("native", default) or wasm ("web").
+# otto build script.
+#
+#   ./build.sh native   headless test harness (build/otto-native)
+#   ./build.sh web      dev build: web/otto.js + web/otto.wasm (node-testable)
+#   ./build.sh tools    dev build of the forge assembler: web/tools/pceas.js/.wasm
+#   ./build.sh dist     THE otto build: one self-contained dist/index.html
+#                       (console + forge assembler + otto asm library)
 set -e
 cd "$(dirname "$0")"
 
@@ -53,68 +59,91 @@ NATIVEOPT="-O2"
 WASMOPT="-Oz -flto"
 GCCFLAGS="-fno-aggressive-loop-optimizations"
 
+# emscripten link flags shared by the otto core builds
+CORE_EMFLAGS="-fwasm-exceptions --closure 1 -sFORCE_FILESYSTEM
+ -sUSE_ZLIB=1 -sALLOW_MEMORY_GROWTH=0 -sINITIAL_MEMORY=96MB -sSTACK_SIZE=2MB
+ -sMODULARIZE=1 -sEXPORT_NAME=OttoModule
+ -sEXPORTED_FUNCTIONS=_malloc,_free
+ -sEXPORTED_RUNTIME_METHODS=HEAP8,HEAPU8,HEAP16,HEAP32,HEAPF32,FS,FS_writeFile,FS_readFile,FS_unlink,UTF8ToString,stringToNewUTF8"
+
+# the otto assembly library: elmer's Boost-licensed bare/core startup + helper
+# code from the huc repo, curated to otto's cartridge-only identity, plus the
+# shared hardware include files and the default font data.
+stage_ottolib() {
+  rm -rf build/ottolib
+  mkdir -p build/ottolib
+  cp huc/examples/asm/elmer/include/* build/ottolib/
+  rm -f build/ottolib/{acd.asm,adpcm.asm,cdrom.asm,ipl-scd.dat,mb128-base.asm,ted2.asm,ted2-fat32.asm,ted2-sd.asm,movie.asm,kickc.asm,kickc-final.asm}
+  cp huc/include/hucc/{pceas.inc,pcengine.inc,common.asm,vdc.asm,vce.asm,joypad.asm,core.inc,core-config.inc,core-startup.asm,core-kernel.asm} build/ottolib/
+  cp huc/examples/asm/elmer/font/font8x8-ascii-bold-short.dat build/ottolib/
+}
+
+PCEAS_SRCS=""
+for n in main input assemble expr code command macro func proc symbol pcx output crc pce map mml nes atari; do
+  PCEAS_SRCS="$PCEAS_SRCS huc/src/mkit/as/$n.c"
+done
+PCEAS_SRCS="$PCEAS_SRCS $(ls huc/src/mkit/as/pngreadwrite/*.c 2>/dev/null) $(ls huc/src/mkit/as/salvador/*.c 2>/dev/null)"
+
+PCEAS_EMFLAGS="-Oz -flto --closure 1 -sFORCE_FILESYSTEM
+ -sMODULARIZE -sEXPORT_NAME=PceasModule
+ -sEXPORTED_RUNTIME_METHODS=callMain,FS,FS_writeFile,FS_readFile,ENV
+ -sINVOKE_RUN=0 -sEXIT_RUNTIME=0 -sALLOW_MEMORY_GROWTH=1
+ -Ihuc/src/mkit/as/pngreadwrite -Ihuc/src/mkit/as/salvador"
+
 mkdir -p build
 
 if [ "$TARGET" = "native" ]; then
   for f in $TRIO_SRCS; do
-    gcc -std=gnu99 $GCCFLAGS $FLAGS $DEFINES -c "$f" -o "build/$(basename ${f%.c}).o"
+    gcc -std=gnu99 $NATIVEOPT $GCCFLAGS $FLAGS $DEFINES -c "$f" -o "build/$(basename ${f%.c}).o"
   done
   g++ -std=gnu++11 $NATIVEOPT $GCCFLAGS $FLAGS $DEFINES -o build/otto-native otto.cpp $CORE_SRCS build/trio*.o -lz -lm
   echo "built: build/otto-native"
-elif [ "$TARGET" = "web" ]; then
-  for f in $TRIO_SRCS; do
-    emcc -std=gnu99 $FLAGS $DEFINES -c "$f" -o "build/em_$(basename ${f%.c}).o"
-  done
-  em++ -std=gnu++11 $WASMOPT $FLAGS $DEFINES -fwasm-exceptions --closure 1 \
-    -sUSE_ZLIB=1 -sALLOW_MEMORY_GROWTH=0 -sINITIAL_MEMORY=96MB -sSTACK_SIZE=2MB \
-    -sMODULARIZE=1 -sEXPORT_NAME=OttoModule -sENVIRONMENT=web,node \
-    -sEXPORTED_FUNCTIONS=_malloc,_free \
-    -sEXPORTED_RUNTIME_METHODS=HEAP8,HEAPU8,HEAP16,HEAP32,HEAPF32,FS,UTF8ToString,stringToNewUTF8 \
-    -o web/otto.js otto.cpp $CORE_SRCS build/em_trio*.o
-  echo "built: web/otto.js + web/otto.wasm"
-elif [ "$TARGET" = "tools" ]; then
-  # hucc + pceas compiled to wasm, with the hucc include tree preloaded.
-  # These are otto's built-in dev tools: C compiler + assembler in the browser.
-  HUCC_SRCS=""
-  for n in code const data error expr function gen io lex main optimize pragma preproc primary pseudo stmt sym while struct enum initials; do
-    HUCC_SRCS="$HUCC_SRCS huc/src/hucc/$n.c"
-  done
-  PCEAS_SRCS=""
-  for n in main input assemble expr code command macro func proc symbol pcx output crc pce map mml nes atari; do
-    PCEAS_SRCS="$PCEAS_SRCS huc/src/mkit/as/$n.c"
-  done
-  PCEAS_SRCS="$PCEAS_SRCS $(ls huc/src/mkit/as/pngreadwrite/*.c) $(ls huc/src/mkit/as/salvador/*.c)"
 
-  TOOLFLAGS="-O2 -sMODULARIZE -sEXPORTED_RUNTIME_METHODS=callMain,FS,ENV -sINVOKE_RUN=0 -sEXIT_RUNTIME=0 -sALLOW_MEMORY_GROWTH=1 -sENVIRONMENT=web,node --preload-file huc/include/hucc@/include/hucc"
-  mkdir -p web/tools
-  emcc $TOOLFLAGS -sEXPORT_NAME=HuccModule -o web/tools/hucc.js $HUCC_SRCS
-  emcc $TOOLFLAGS -sEXPORT_NAME=PceasModule -Ihuc/src/mkit/as/pngreadwrite -Ihuc/src/mkit/as/salvador -o web/tools/pceas.js $PCEAS_SRCS
-  echo "built: web/tools/{hucc,pceas}.{js,wasm,data}"
-elif [ "$TARGET" = "dist" ]; then
-  # The final otto build: ONE self-contained index.html. The wasm is embedded
-  # in the emscripten glue (SINGLE_FILE), which is then inlined into the page.
+elif [ "$TARGET" = "web" ]; then
   for f in $TRIO_SRCS; do
     emcc -std=gnu99 $WASMOPT $FLAGS $DEFINES -c "$f" -o "build/em_$(basename ${f%.c}).o"
   done
-  em++ -std=gnu++11 $WASMOPT $FLAGS $DEFINES -fwasm-exceptions --closure 1 \
-    -sUSE_ZLIB=1 -sALLOW_MEMORY_GROWTH=0 -sINITIAL_MEMORY=96MB -sSTACK_SIZE=2MB \
-    -sMODULARIZE=1 -sEXPORT_NAME=OttoModule -sENVIRONMENT=web -sSINGLE_FILE=1 \
-    -sEXPORTED_FUNCTIONS=_malloc,_free \
-    -sEXPORTED_RUNTIME_METHODS=HEAP8,HEAPU8,HEAP16,HEAP32,HEAPF32,FS,UTF8ToString,stringToNewUTF8 \
+  em++ -std=gnu++11 $WASMOPT $FLAGS $DEFINES $CORE_EMFLAGS -sENVIRONMENT=web,node \
+    -o web/otto.js otto.cpp $CORE_SRCS build/em_trio*.o
+  echo "built: web/otto.js + web/otto.wasm"
+
+elif [ "$TARGET" = "tools" ]; then
+  stage_ottolib
+  mkdir -p web/tools
+  emcc -std=gnu99 $PCEAS_EMFLAGS -sENVIRONMENT=web,node \
+    --embed-file build/ottolib@/lib \
+    -o web/tools/pceas.js $PCEAS_SRCS
+  echo "built: web/tools/pceas.js + web/tools/pceas.wasm (otto asm library embedded)"
+
+elif [ "$TARGET" = "dist" ]; then
+  # console
+  for f in $TRIO_SRCS; do
+    emcc -std=gnu99 $WASMOPT $FLAGS $DEFINES -c "$f" -o "build/em_$(basename ${f%.c}).o"
+  done
+  em++ -std=gnu++11 $WASMOPT $FLAGS $DEFINES $CORE_EMFLAGS -sENVIRONMENT=web -sSINGLE_FILE=1 \
     -o build/otto-sf.js otto.cpp $CORE_SRCS build/em_trio*.o
+  # forge assembler
+  stage_ottolib
+  emcc -std=gnu99 $PCEAS_EMFLAGS -sENVIRONMENT=web -sSINGLE_FILE=1 \
+    --embed-file build/ottolib@/lib \
+    -o build/pceas-sf.js $PCEAS_SRCS
+  # one file
   mkdir -p dist
   python3 - <<'EOF'
 html = open('web/index.html').read()
-js = open('build/otto-sf.js').read()
-assert '</script' not in js.lower(), 'glue contains </script>, cannot inline safely'
+otto_js = open('build/otto-sf.js').read()
+pceas_js = open('build/pceas-sf.js').read()
+for js in (otto_js, pceas_js):
+    assert '</script' not in js.lower(), 'glue contains </script>, cannot inline safely'
 marker = '<script src="otto.js"></script>'
 assert marker in html, 'script marker not found in web/index.html'
-html = html.replace(marker, '<script>' + js + '</script>')
+html = html.replace(marker, '<script>' + pceas_js + '</script>\n<script>' + otto_js + '</script>')
 open('dist/index.html', 'w').write(html)
 import os
 print('dist/index.html: %d bytes' % os.path.getsize('dist/index.html'))
 EOF
-  echo "built: dist/index.html (single file)"
+  echo "built: dist/index.html (single file: console + forge)"
+
 else
   echo "usage: $0 [native|web|tools|dist]" >&2
   exit 1

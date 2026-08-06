@@ -28,10 +28,38 @@
  #overlay.drag { outline: 3px dashed #ff8c3b; outline-offset: -12px; }
  #overlay.hidden { display: none; }
  #overlay b { color: #ff8c3b; }
- #status { color: #777; font-size: 13px; min-height: 20px; margin-bottom: 24px; }
+ #status { color: #777; font-size: 13px; min-height: 20px; margin-bottom: 8px; }
  kbd { background: #26262c; border: 1px solid #3a3a42; border-radius: 4px; padding: 0 6px; font: inherit; }
  .keys { font-size: 13px; color: #999; margin-bottom: 8px; }
  input[type=file] { display: none; }
+ /* ---- the forge ---- */
+ #forgebtn {
+  background: none; border: 1px solid #3a3a42; border-radius: 6px; color: #999;
+  font: inherit; font-size: 13px; padding: 4px 14px; cursor: pointer; margin-bottom: 20px;
+ }
+ #forgebtn:hover { color: #ff8c3b; border-color: #ff8c3b; }
+ #forge { width: min(92vw, 900px); margin-bottom: 30px; }
+ #forge.hidden { display: none; }
+ #asmsrc {
+  width: 100%; height: 420px; resize: vertical; background: #101014; color: #d8d8d8;
+  border: 1px solid #333; border-radius: 6px; padding: 12px; font: 13px/1.45 ui-monospace, "Cascadia Mono", Menlo, monospace;
+  white-space: pre; tab-size: 8; outline: none;
+ }
+ #asmsrc:focus { border-color: #4cc9f0; }
+ #forgectl { display: flex; align-items: center; gap: 14px; margin: 10px 0; }
+ #asmrun {
+  background: #ff8c3b; border: none; border-radius: 6px; color: #16161a;
+  font: inherit; font-weight: 700; padding: 6px 18px; cursor: pointer;
+ }
+ #asmrun:hover { background: #ffa35e; }
+ #forgectl .hint { color: #666; font-size: 13px; }
+ #asmlog {
+  background: #101014; border: 1px solid #333; border-radius: 6px; padding: 10px 12px;
+  font-size: 12px; line-height: 1.5; color: #999; white-space: pre-wrap; margin: 0;
+  max-height: 180px; overflow-y: auto;
+ }
+ #asmlog:empty { display: none; }
+ #asmlog .err { color: #ff6b6b; }
 </style>
 </head>
 <body>
@@ -56,6 +84,16 @@
  <input type="file" id="file" accept=".pce,.sgx">
 </div>
 <div id="status">loading core&hellip;</div>
+
+<button id="forgebtn">&#9874; the forge</button>
+<div id="forge" class="hidden">
+ <textarea id="asmsrc" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea>
+ <div id="forgectl">
+  <button id="asmrun">assemble &amp; run</button>
+  <span class="hint"><kbd>Ctrl</kbd>+<kbd>Enter</kbd> &middot; HuC6280 assembly &middot; the otto library is on the include path</span>
+ </div>
+ <pre id="asmlog"></pre>
+</div>
 
 <script src="otto.js"></script>
 <script>
@@ -245,6 +283,17 @@ const KEYMAP = {
  KeyA: 8, KeyS: 9, KeyD: 10, KeyF: 11,
 };
 addEventListener('keydown', (e) => {
+ const forgeTarget = e.target.closest && e.target.closest('#forge');
+ if (forgeTarget) {
+  if ((e.ctrlKey || e.metaKey) && e.code === 'Enter') { e.preventDefault(); assembleAndRun(); return; }
+  if (e.target.id === 'asmsrc' && e.code === 'Tab') {
+   e.preventDefault();
+   const el = e.target, st = el.selectionStart;
+   el.setRangeText('\t', st, el.selectionEnd, 'end');
+   el.dispatchEvent(new Event('input'));
+  }
+  return;
+ }
  if (e.code === 'KeyM' && !e.repeat) {
   mode6 = !mode6;
   flash(`pad mode: ${mode6 ? '6-button' : '2-button'}`);
@@ -256,6 +305,7 @@ addEventListener('keydown', (e) => {
  if (e.code in KEYMAP) { buttons |= 1 << KEYMAP[e.code]; e.preventDefault(); }
 });
 addEventListener('keyup', (e) => {
+ if (e.target.closest && e.target.closest('#forge')) return;
  if (e.code in KEYMAP) { buttons &= ~(1 << KEYMAP[e.code]); e.preventDefault(); }
 });
 
@@ -300,14 +350,14 @@ function restoreBRAM(base) {
   const bin = atob(b64);
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  M.FS.writeFile(`/${base}.sav`, bytes);
+  M.FS_writeFile(`/${base}.sav`, bytes);
  } catch (e) { console.warn('BRAM restore failed:', e); }
 }
 
 function persistBRAM(base) {
  if (!base) return;
  try {
-  const bytes = M.FS.readFile(`/${base}.sav`);
+  const bytes = M.FS_readFile(`/${base}.sav`);
   localStorage.setItem(savKey(base), btoa(String.fromCharCode(...bytes)));
  } catch (e) { /* no save file: game never used BRAM */ }
 }
@@ -452,6 +502,193 @@ addEventListener('drop', async (e) => {
  const f = e.dataTransfer.files[0];
  if (f) loadROM(await f.arrayBuffer(), f.name);
 });
+
+
+/* ============================== the forge ============================ */
+/* otto's built-in assembler: pceas compiled to wasm, with the otto asm
+   library on its include path. Source lives in the page; carts are born
+   here and boot straight into the console above. */
+
+const forgeEl = document.getElementById('forge');
+const forgeBtn = document.getElementById('forgebtn');
+const srcEl = document.getElementById('asmsrc');
+const logEl = document.getElementById('asmlog');
+
+const STARTER_SRC = `; ***************************************************************************
+;
+; welcome.asm — the otto starter cart
+;
+; Derived from John Brandwood's "hello, world" example (Boost License 1.0).
+; Assembles with otto's built-in pceas and the otto assembly library.
+;
+; ***************************************************************************
+
+BAT_LINE	=	64
+BAT_SIZE	=	64 * 32
+SAT_ADDR	=	BAT_SIZE		; SAT takes 16 tiles of VRAM.
+CHR_ZERO	=	BAT_SIZE / 16		; 1st tile # after the BAT.
+CHR_0x10	=	CHR_ZERO + 16		; 1st tile # after the SAT.
+CHR_0x20	=	CHR_ZERO + 32		; ASCII ' ' CHR tile #.
+
+		include "bare-startup.asm"	; Minimal startup code.
+
+		.list
+		.mlist
+
+		include	"common.asm"		; Common helpers.
+		include	"vdc.asm"		; Useful VDC routines.
+		include	"font.asm"		; Useful font routines.
+		include "joypad.asm"		; Joypad routines.
+
+		.code
+
+bare_main:	call	init_256x224		; Initialize VDC & VRAM.
+
+		; Upload the font to VRAM.
+
+		stz	<_di + 0		; Destination VRAM address.
+		lda	#>(CHR_0x10 * 16)
+		sta	<_di + 1
+		lda	#$FF			; Font in colors 4-7:
+		sta	<_al			; bitplane 2 = $FF,
+		stz	<_ah			; bitplane 3 = $00.
+		lda	#16 + 96		; 16 graphics + 96 ASCII.
+		sta	<_bl
+		lda	#<my_font		; Address of font data.
+		sta	<_bp + 0
+		lda	#>my_font
+		sta	<_bp + 1
+		ldy	#^my_font
+		call	dropfnt8x8_vdc		; Upload font to VRAM.
+
+		; Upload the palette to the VCE.
+
+		stz	<_al			; Start at palette 0 (BG).
+		lda	#1			; Copy 1 palette of 16 colors.
+		sta	<_ah
+		lda	#<otto_colors		; Set ptr to palette data.
+		sta	<_bp + 0
+		lda	#>otto_colors
+		sta	<_bp + 1
+		ldy	#^otto_colors
+		call	load_palettes		; Queue the palette...
+		call	xfer_palettes		; ...and transfer it now.
+
+		; Print the message.
+
+		lda	#<(13*64 + 9)		; Destination VRAM address.
+		sta	<_di + 0
+		lda	#>(13*64 + 9)
+		sta	<_di + 1
+		call	vdc_di_to_mawr
+		cly
+		bsr	.print_message
+
+		call	set_dspon		; Enable the background layer.
+
+		; Forever: pulse the background color through the blues.
+
+.loop:		call	wait_vsync		; Wait for vsync.
+		inc	<_al			; Frame counter.
+		lda	<_al
+		lsr	a			; Slow the pulse down.
+		lsr	a
+		lsr	a
+		and	#7			; 8 shades of blue (9-bit GRB).
+		stz	VCE_CTA + 0		; VCE color #0 (background).
+		stz	VCE_CTA + 1
+		sta	VCE_CTW + 0		; Blue lives in bits 0-2.
+		stz	VCE_CTW + 1
+		bra	.loop
+
+.print_loop:	clc				; Write ASCII to the VDC.
+		adc	#<CHR_ZERO
+		sta	VDC_DL
+		lda	#$00
+		adc	#>CHR_ZERO
+		sta	VDC_DH
+		iny
+.print_message:	lda	.message_text, y
+		bne	.print_loop
+		rts
+
+.message_text:	db	"welcome to otto!",0
+
+		.data
+
+		align	2
+otto_colors:	dw	$0000,$0001,$01B2,$01B2,$0002,$004C,$0169,$01B2
+		dw	$0000,$0000,$0000,$0000,$0000,$0000,$0000,$0000
+
+my_font:	incbin	"font8x8-ascii-bold-short.dat"
+`;
+
+srcEl.value = localStorage.getItem('otto.forge.src') || STARTER_SRC;
+let srcSaveT = 0;
+srcEl.addEventListener('input', () => {
+ clearTimeout(srcSaveT);
+ srcSaveT = setTimeout(() => localStorage.setItem('otto.forge.src', srcEl.value), 500);
+});
+
+forgeBtn.addEventListener('click', () => {
+ forgeEl.classList.toggle('hidden');
+ if (!forgeEl.classList.contains('hidden')) srcEl.focus();
+});
+
+// dev builds load the assembler lazily; in the single-file build it is
+// already inlined and this resolves immediately.
+function getPceas() {
+ if (typeof PceasModule !== 'undefined') return Promise.resolve(PceasModule);
+ return new Promise((res, rej) => {
+  const sc = document.createElement('script');
+  sc.src = 'tools/pceas.js';
+  sc.onload = () => res(PceasModule);
+  sc.onerror = () => rej(new Error('could not load the assembler'));
+  document.head.appendChild(sc);
+ });
+}
+
+let assembling = false;
+async function assembleAndRun() {
+ if (assembling) return;
+ assembling = true;
+ logEl.textContent = 'assembling…';
+ try {
+  const factory = await getPceas();
+  const lines = [];
+  const as = await factory({
+   thisProgram: 'pceas',
+   print: (t) => lines.push(t),
+   printErr: (t) => lines.push(t),
+   preRun: [(m) => { m.ENV.PCE_INCLUDE = '/lib'; }],
+  });
+  as.FS_writeFile('/main.asm', srcEl.value);
+  let rc = 0;
+  try { rc = as.callMain(['--newproc', '--strip', '--raw', '--pad', 'main.asm']); }
+  catch (e) { if (e.name === 'ExitStatus') rc = e.status; else throw e; }
+
+  const interesting = lines.filter((l) =>
+   /error|warning|unable|undefined|fail/i.test(l) || /^#\[/.test(l));
+  if (rc !== 0) {
+   logEl.innerHTML = '';
+   const span = document.createElement('span');
+   span.className = 'err';
+   span.textContent = (interesting.length ? interesting : lines.slice(-12)).join('\n');
+   logEl.appendChild(span);
+   flash('assembly failed');
+   return;
+  }
+  const cart = as.FS_readFile('/main.pce');
+  logEl.textContent = `ok — ${cart.length} byte cart`;
+  await loadROM(cart, 'forge.pce');
+ } catch (e) {
+  logEl.textContent = 'forge error: ' + e;
+ } finally {
+  assembling = false;
+ }
+}
+
+document.getElementById('asmrun').addEventListener('click', assembleAndRun);
 
 /* ============================== boot ================================= */
 
