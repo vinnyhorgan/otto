@@ -775,6 +775,13 @@ EMSCRIPTEN_KEEPALIVE void otto_dbg_bp_flush(int type)
  Otto::GameInfo->Debugger->FlushBreakPoints(type);
 }
 
+// Drop the CPU callback entirely (call after clearing the last breakpoint,
+// so the core removes its per-instruction hook and runs at full speed).
+EMSCRIPTEN_KEEPALIVE void otto_dbg_watch_off(void)
+{
+ Otto::GameInfo->Debugger->SetCPUCallback(NULL, false);
+}
+
 EMSCRIPTEN_KEEPALIVE int otto_dbg_bp_hit(void)   // read-and-clear
 {
  const int r = dbg_bp_hit;
