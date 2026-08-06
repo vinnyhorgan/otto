@@ -10,9 +10,12 @@ permissions:
   pages: write
   id-token: write
 
+# never cancel an in-flight Pages deployment: killing one mid-deploy leaves a
+# stuck deployment on GitHub's side that blocks the queue for ~an hour.
+# newer pushes simply wait their turn (pending runs collapse to the newest).
 concurrency:
   group: pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build:
