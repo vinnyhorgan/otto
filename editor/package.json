@@ -1,0 +1,20 @@
+{
+  "name": "otto-editor",
+  "private": true,
+  "description": "builds web/vendor/otto-editor.js — the forge's editor (CodeMirror 6 + hand-written pceas language mode)",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "@codemirror/commands": "^6.6.0",
+    "@codemirror/language": "^6.10.0",
+    "@codemirror/search": "^6.5.0",
+    "@codemirror/state": "^6.4.0",
+    "@codemirror/view": "^6.28.0",
+    "@lezer/highlight": "^1.2.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.24.0"
+  }
+}

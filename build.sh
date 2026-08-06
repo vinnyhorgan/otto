@@ -123,11 +123,15 @@ elif [ "$TARGET" = "dist" ]; then
 html = open('web/index.html').read()
 otto_js = open('build/otto-sf.js').read()
 pceas_js = open('build/pceas-sf.js').read()
-for js in (otto_js, pceas_js):
+editor_js = open('web/vendor/otto-editor.js').read()
+for js in (otto_js, pceas_js, editor_js):
     assert '</script' not in js.lower(), 'glue contains </script>, cannot inline safely'
 marker = '<script src="otto.js"></script>'
 assert marker in html, 'script marker not found in web/index.html'
 html = html.replace(marker, '<script>' + pceas_js + '</script>\n<script>' + otto_js + '</script>')
+edmarker = '<script src="vendor/otto-editor.js"></script>'
+assert edmarker in html, 'editor script marker not found in web/index.html'
+html = html.replace(edmarker, '<script>' + editor_js + '</script>')
 open('dist/index.html', 'w').write(html)
 import os
 print('dist/index.html: %d bytes' % os.path.getsize('dist/index.html'))

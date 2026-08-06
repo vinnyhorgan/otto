@@ -7,3 +7,4 @@
 /dist/
 /roms/
 *.sav
+/editor/node_modules/

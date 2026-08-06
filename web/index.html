@@ -41,17 +41,21 @@
  #forge { width: min(92vw, 900px); margin-bottom: 30px; }
  #forge.hidden { display: none; }
  #asmsrc {
-  width: 100%; height: 420px; resize: vertical; background: #101014; color: #d8d8d8;
-  border: 1px solid #333; border-radius: 6px; padding: 12px; font: 13px/1.45 ui-monospace, "Cascadia Mono", Menlo, monospace;
-  white-space: pre; tab-size: 8; outline: none;
+  width: 100%; height: 420px; resize: vertical; overflow: hidden; background: #101014;
+  border: 1px solid #333; border-radius: 6px;
  }
- #asmsrc:focus { border-color: #4cc9f0; }
+ #asmsrc:focus-within { border-color: #4cc9f0; }
  #forgectl { display: flex; align-items: center; gap: 14px; margin: 10px 0; }
  #asmrun {
   background: #ff8c3b; border: none; border-radius: 6px; color: #16161a;
   font: inherit; font-weight: 700; padding: 6px 18px; cursor: pointer;
  }
  #asmrun:hover { background: #ffa35e; }
+ #asmexport {
+  background: none; border: 1px solid #3a3a42; border-radius: 6px; color: #999;
+  font: inherit; font-size: 13px; padding: 5px 14px; cursor: pointer;
+ }
+ #asmexport:hover { color: #4cc9f0; border-color: #4cc9f0; }
  #forgectl .hint { color: #666; font-size: 13px; }
  #asmlog {
   background: #101014; border: 1px solid #333; border-radius: 6px; padding: 10px 12px;
@@ -71,7 +75,7 @@
 <div id="stage">
  <canvas id="screen" width="1024" height="768"></canvas>
  <div id="overlay">
-  <div><b>Drop a .pce or .sgx ROM here</b> or click to choose a file</div>
+  <div><b>Drop a .otto, .pce or .sgx cart here</b> or click to choose a file</div>
   <div class="keys">
    <kbd>&larr;&uarr;&darr;&rarr;</kbd> d-pad &nbsp; <kbd>X</kbd> I &nbsp; <kbd>Z</kbd> II &nbsp;
    <kbd>Shift</kbd> Select &nbsp; <kbd>Enter</kbd> Run
@@ -81,20 +85,22 @@
    <kbd>F5</kbd> save state &nbsp; <kbd>F8</kbd> load state
   </div>
  </div>
- <input type="file" id="file" accept=".pce,.sgx">
+ <input type="file" id="file" accept=".otto,.pce,.sgx">
 </div>
 <div id="status">loading core&hellip;</div>
 
 <button id="forgebtn">&#9874; the forge</button>
 <div id="forge" class="hidden">
- <textarea id="asmsrc" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea>
+ <div id="asmsrc"></div>
  <div id="forgectl">
   <button id="asmrun">assemble &amp; run</button>
+  <button id="asmexport">export .otto</button>
   <span class="hint"><kbd>Ctrl</kbd>+<kbd>Enter</kbd> &middot; HuC6280 assembly &middot; the otto library is on the include path</span>
  </div>
  <pre id="asmlog"></pre>
 </div>
 
+<script src="vendor/otto-editor.js"></script>
 <script src="otto.js"></script>
 <script>
 'use strict';
@@ -285,12 +291,11 @@ const KEYMAP = {
 addEventListener('keydown', (e) => {
  const forgeTarget = e.target.closest && e.target.closest('#forge');
  if (forgeTarget) {
-  if ((e.ctrlKey || e.metaKey) && e.code === 'Enter') { e.preventDefault(); assembleAndRun(); return; }
-  if (e.target.id === 'asmsrc' && e.code === 'Tab') {
+  // Keys inside the forge never reach the pad. The editor binds Ctrl+Enter
+  // itself (and preventDefaults it); this catches the buttons/log too.
+  if ((e.ctrlKey || e.metaKey) && e.code === 'Enter' && !e.defaultPrevented) {
    e.preventDefault();
-   const el = e.target, st = el.selectionStart;
-   el.setRangeText('\t', st, el.selectionEnd, 'end');
-   el.dispatchEvent(new Event('input'));
+   assembleAndRun();
   }
   return;
  }
@@ -457,9 +462,111 @@ function tick() {
  }
 }
 
+/* ========================= .otto cart format ========================= */
+/* otto's native cart container (see FORMAT.md). Chunked and forward-
+   compatible; the ROM payload inflates to exactly the raw cart image the
+   core sees. Everything here is browser-native: CompressionStream for
+   deflate, hand-rolled CRC-32. */
+
+const CRC32_TABLE = (() => {
+ const t = new Uint32Array(256);
+ for (let n = 0; n < 256; n++) {
+  let c = n;
+  for (let k = 0; k < 8; k++) c = (c & 1) ? 0xEDB88320 ^ (c >>> 1) : c >>> 1;
+  t[n] = c;
+ }
+ return t;
+})();
+function crc32(bytes) {
+ let c = 0xFFFFFFFF;
+ for (let i = 0; i < bytes.length; i++) c = CRC32_TABLE[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8);
+ return (c ^ 0xFFFFFFFF) >>> 0;
+}
+
+async function pipeBytes(bytes, stream) {
+ const out = new Response(new Blob([bytes]).stream().pipeThrough(stream));
+ return new Uint8Array(await out.arrayBuffer());
+}
+const deflateRaw = (b) => pipeBytes(b, new CompressionStream('deflate-raw'));
+const inflateRaw = (b) => pipeBytes(b, new DecompressionStream('deflate-raw'));
+
+function isOttoCart(bytes) {          // "OTTO"
+ return bytes.length >= 6 &&
+  bytes[0] === 0x4F && bytes[1] === 0x54 && bytes[2] === 0x54 && bytes[3] === 0x4F;
+}
+
+async function packOtto(rom, meta) {
+ const enc = new TextEncoder();
+ const chunks = [];
+ const pushChunk = (type, payload) => {
+  const head = new Uint8Array(8);
+  head.set(enc.encode(type));
+  new DataView(head.buffer).setUint32(4, payload.length, true);
+  chunks.push(head, payload);
+ };
+ if (meta && Object.keys(meta).length)
+  pushChunk('META', enc.encode(JSON.stringify(meta)));
+ const packed = await deflateRaw(rom);
+ const romChunk = new Uint8Array(8 + packed.length);
+ const dv = new DataView(romChunk.buffer);
+ dv.setUint32(0, rom.length, true);
+ dv.setUint32(4, crc32(rom), true);
+ romChunk.set(packed, 8);
+ pushChunk('ROM ', romChunk);
+
+ const out = new Uint8Array(6 + chunks.reduce((n, c) => n + c.length, 0));
+ out.set([0x4F, 0x54, 0x54, 0x4F, 1, 0]);   // magic, version 1, reserved
+ let o = 6;
+ for (const c of chunks) { out.set(c, o); o += c.length; }
+ return out;
+}
+
+async function unpackOtto(bytes) {
+ if (bytes[4] !== 1) throw new Error(`unsupported .otto version ${bytes[4]}`);
+ const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+ const dec = new TextDecoder();
+ let meta = {}, rom = null;
+ let o = 6;
+ while (o + 8 <= bytes.length) {
+  const type = dec.decode(bytes.subarray(o, o + 4));
+  const len = dv.getUint32(o + 4, true);
+  o += 8;
+  if (o + len > bytes.length) throw new Error(`truncated ${type} chunk`);
+  const payload = bytes.subarray(o, o + len);
+  o += len;
+  if (type === 'META') {
+   try { meta = JSON.parse(dec.decode(payload)); } catch (e) { meta = {}; }
+  } else if (type === 'ROM ') {
+   const pv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+   const rawSize = pv.getUint32(0, true), crc = pv.getUint32(4, true);
+   try { rom = await inflateRaw(payload.subarray(8)); }
+   catch (e) { throw new Error('corrupt ROM data'); }
+   if (rom.length !== rawSize) throw new Error('ROM size mismatch');
+   if (crc32(rom) !== crc) throw new Error('ROM checksum mismatch');
+  }
+  // unknown chunk types are skipped: forward compatible
+ }
+ if (!rom) throw new Error('no ROM chunk');
+ return { rom, meta };
+}
+
 /* ============================ ROM loading ============================ */
 
 async function loadROM(buf, name) {
+ let bytes = ArrayBuffer.isView(buf) ? buf : new Uint8Array(buf);
+ let title = null;
+ if (isOttoCart(bytes)) {
+  try {
+   const cart = await unpackOtto(bytes);
+   bytes = cart.rom;
+   if (typeof cart.meta.title === 'string') title = cart.meta.title;
+  } catch (e) {
+   statusEl.textContent = `bad .otto cart: ${e.message || e}`;
+   return;
+  }
+ }
+ const shown = title || name;
+
  if (!actx) await audioInit();
  await actx.resume();
  if (audioSent < actx.currentTime) audioSent = actx.currentTime;
@@ -467,25 +574,24 @@ async function loadROM(buf, name) {
  const base = sanitize(name);
  restoreBRAM(base);              // must be in MEMFS before the core loads
 
- const bytes = new Uint8Array(buf);
  const ptr = M._malloc(bytes.length);
  M.HEAPU8.set(bytes, ptr);
  const namePtr = M.stringToNewUTF8(base);   // extension-stripped: must match the .sav file we restore
  const ok = M._otto_load_rom(ptr, bytes.length, 48000, namePtr);
  M._free(namePtr);
  M._free(ptr);
- if (!ok) { statusEl.textContent = `failed to load ${name}`; return; }
+ if (!ok) { statusEl.textContent = `failed to load ${shown}`; return; }
 
  persistBRAM(savBase);           // the load closed the previous game (if any)
  savBase = base;
 
  romLoaded = true;
  overlay.classList.add('hidden');
- statusEl.textContent = `running ${name}`;
+ statusEl.textContent = `running ${shown}`;
 
  // resume hint if a snapshot exists for this game
  idbGet(`state.${base}`).then((s) => s || idbGet(`auto.${base}`)).then((s) => {
-  if (s) flash(`running ${name} — press F8 to resume`);
+  if (s) flash(`running ${shown} — press F8 to resume`);
  }).catch(() => {});
 }
 
@@ -522,6 +628,11 @@ const STARTER_SRC = `; *********************************************************
 ; Assembles with otto's built-in pceas and the otto assembly library.
 ;
 ; ***************************************************************************
+
+; Cart metadata, read by "export .otto":
+
+;otto title: welcome
+;otto author: otto
 
 BAT_LINE	=	64
 BAT_SIZE	=	64 * 32
@@ -623,16 +734,20 @@ otto_colors:	dw	$0000,$0001,$01B2,$01B2,$0002,$004C,$0169,$01B2
 my_font:	incbin	"font8x8-ascii-bold-short.dat"
 `;
 
-srcEl.value = localStorage.getItem('otto.forge.src') || STARTER_SRC;
 let srcSaveT = 0;
-srcEl.addEventListener('input', () => {
- clearTimeout(srcSaveT);
- srcSaveT = setTimeout(() => localStorage.setItem('otto.forge.src', srcEl.value), 500);
+const editor = OttoEditor.create({
+ parent: srcEl,
+ doc: localStorage.getItem('otto.forge.src') || STARTER_SRC,
+ onChange: () => {
+  clearTimeout(srcSaveT);
+  srcSaveT = setTimeout(() => localStorage.setItem('otto.forge.src', editor.getValue()), 500);
+ },
+ onSubmit: () => assembleAndRun(),
 });
 
 forgeBtn.addEventListener('click', () => {
  forgeEl.classList.toggle('hidden');
- if (!forgeEl.classList.contains('hidden')) srcEl.focus();
+ if (!forgeEl.classList.contains('hidden')) editor.focus();
 });
 
 // dev builds load the assembler lazily; in the single-file build it is
@@ -648,39 +763,80 @@ function getPceas() {
  });
 }
 
+async function forgeAssemble(src) {
+ const factory = await getPceas();
+ const lines = [];
+ const as = await factory({
+  thisProgram: 'pceas',
+  print: (t) => lines.push(t),
+  printErr: (t) => lines.push(t),
+  preRun: [(m) => { m.ENV.PCE_INCLUDE = '/lib'; }],
+ });
+ as.FS_writeFile('/main.asm', src);
+ let rc = 0;
+ try { rc = as.callMain(['--newproc', '--strip', '--raw', '--pad', 'main.asm']); }
+ catch (e) { if (e.name === 'ExitStatus') rc = e.status; else throw e; }
+ if (rc !== 0) return { ok: false, lines };
+ return { ok: true, cart: as.FS_readFile('/main.pce'), lines };
+}
+
+function showAsmErrors(lines) {
+ const interesting = lines.filter((l) =>
+  /error|warning|unable|undefined|fail/i.test(l) || /^#\[/.test(l));
+ logEl.innerHTML = '';
+ const span = document.createElement('span');
+ span.className = 'err';
+ span.textContent = (interesting.length ? interesting : lines.slice(-12)).join('\n');
+ logEl.appendChild(span);
+ flash('assembly failed');
+}
+
+// "; otto"-prefixed comments carry cart metadata into the .otto export:
+//   ;otto title: my game
+function forgeMeta(src) {
+ const meta = {};
+ const re = /^;otto\s+(title|author|description)\s*:\s*(.+)$/gim;
+ let m;
+ while ((m = re.exec(src))) meta[m[1].toLowerCase()] = m[2].trim();
+ return meta;
+}
+
 let assembling = false;
 async function assembleAndRun() {
  if (assembling) return;
  assembling = true;
  logEl.textContent = 'assembling…';
  try {
-  const factory = await getPceas();
-  const lines = [];
-  const as = await factory({
-   thisProgram: 'pceas',
-   print: (t) => lines.push(t),
-   printErr: (t) => lines.push(t),
-   preRun: [(m) => { m.ENV.PCE_INCLUDE = '/lib'; }],
-  });
-  as.FS_writeFile('/main.asm', srcEl.value);
-  let rc = 0;
-  try { rc = as.callMain(['--newproc', '--strip', '--raw', '--pad', 'main.asm']); }
-  catch (e) { if (e.name === 'ExitStatus') rc = e.status; else throw e; }
+  const res = await forgeAssemble(editor.getValue());
+  if (!res.ok) { showAsmErrors(res.lines); return; }
+  logEl.textContent = `ok — ${res.cart.length} byte cart`;
+  await loadROM(res.cart, 'forge.pce');
+ } catch (e) {
+  logEl.textContent = 'forge error: ' + e;
+ } finally {
+  assembling = false;
+ }
+}
 
-  const interesting = lines.filter((l) =>
-   /error|warning|unable|undefined|fail/i.test(l) || /^#\[/.test(l));
-  if (rc !== 0) {
-   logEl.innerHTML = '';
-   const span = document.createElement('span');
-   span.className = 'err';
-   span.textContent = (interesting.length ? interesting : lines.slice(-12)).join('\n');
-   logEl.appendChild(span);
-   flash('assembly failed');
-   return;
-  }
-  const cart = as.FS_readFile('/main.pce');
-  logEl.textContent = `ok — ${cart.length} byte cart`;
-  await loadROM(cart, 'forge.pce');
+async function exportOtto() {
+ if (assembling) return;
+ assembling = true;
+ logEl.textContent = 'assembling…';
+ try {
+  const src = editor.getValue();
+  const res = await forgeAssemble(src);
+  if (!res.ok) { showAsmErrors(res.lines); return; }
+  const meta = forgeMeta(src);
+  const cart = await packOtto(res.cart, meta);
+  const fname = (meta.title || 'cart').replace(/[^A-Za-z0-9._-]+/g, '_') + '.otto';
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([cart], { type: 'application/octet-stream' }));
+  a.download = fname;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  logEl.textContent =
+   `exported ${fname} — ${res.cart.length} byte cart packed to ${cart.length} bytes`;
+  flash(`exported ${fname}`);
  } catch (e) {
   logEl.textContent = 'forge error: ' + e;
  } finally {
@@ -689,6 +845,7 @@ async function assembleAndRun() {
 }
 
 document.getElementById('asmrun').addEventListener('click', assembleAndRun);
+document.getElementById('asmexport').addEventListener('click', exportOtto);
 
 /* ============================== boot ================================= */
 
