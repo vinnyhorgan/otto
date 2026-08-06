@@ -66,29 +66,21 @@ CORE_EMFLAGS="-fwasm-exceptions --closure 1 -sFORCE_FILESYSTEM
  -sEXPORTED_FUNCTIONS=_malloc,_free
  -sEXPORTED_RUNTIME_METHODS=HEAP8,HEAPU8,HEAP16,HEAP32,HEAPF32,FS,FS_writeFile,FS_readFile,FS_unlink,UTF8ToString,stringToNewUTF8"
 
-# the otto assembly library: elmer's Boost-licensed bare/core startup + helper
-# code from the huc repo, curated to otto's cartridge-only identity, plus the
-# shared hardware include files and the default font data.
-stage_ottolib() {
-  rm -rf build/ottolib
-  mkdir -p build/ottolib
-  cp huc/examples/asm/elmer/include/* build/ottolib/
-  rm -f build/ottolib/{acd.asm,adpcm.asm,cdrom.asm,ipl-scd.dat,mb128-base.asm,ted2.asm,ted2-fat32.asm,ted2-sd.asm,movie.asm,kickc.asm,kickc-final.asm}
-  cp huc/include/hucc/{pceas.inc,pcengine.inc,common.asm,vdc.asm,vce.asm,joypad.asm,core.inc,core-config.inc,core-startup.asm,core-kernel.asm} build/ottolib/
-  cp huc/examples/asm/elmer/font/font8x8-ascii-bold-short.dat build/ottolib/
-}
+# The forge: pceas (from jbrandwood/huc, vendored unmodified in forge/pceas)
+# and the otto assembly library (forge/lib — elmer's Boost-licensed startup +
+# helper code, curated to otto's cartridge-only identity).
 
 PCEAS_SRCS=""
 for n in main input assemble expr code command macro func proc symbol pcx output crc pce map mml nes atari; do
-  PCEAS_SRCS="$PCEAS_SRCS huc/src/mkit/as/$n.c"
+  PCEAS_SRCS="$PCEAS_SRCS forge/pceas/$n.c"
 done
-PCEAS_SRCS="$PCEAS_SRCS $(ls huc/src/mkit/as/pngreadwrite/*.c 2>/dev/null) $(ls huc/src/mkit/as/salvador/*.c 2>/dev/null)"
+PCEAS_SRCS="$PCEAS_SRCS $(ls forge/pceas/pngreadwrite/*.c) $(ls forge/pceas/salvador/*.c)"
 
 PCEAS_EMFLAGS="-Oz -flto --closure 1 -sFORCE_FILESYSTEM
  -sMODULARIZE -sEXPORT_NAME=PceasModule
  -sEXPORTED_RUNTIME_METHODS=callMain,FS,FS_writeFile,FS_readFile,ENV
  -sINVOKE_RUN=0 -sEXIT_RUNTIME=0 -sALLOW_MEMORY_GROWTH=1
- -Ihuc/src/mkit/as/pngreadwrite -Ihuc/src/mkit/as/salvador"
+ -Iforge/pceas/pngreadwrite -Iforge/pceas/salvador"
 
 mkdir -p build
 
@@ -108,10 +100,9 @@ elif [ "$TARGET" = "web" ]; then
   echo "built: web/otto.js + web/otto.wasm"
 
 elif [ "$TARGET" = "tools" ]; then
-  stage_ottolib
   mkdir -p web/tools
   emcc -std=gnu99 $PCEAS_EMFLAGS -sENVIRONMENT=web,node \
-    --embed-file build/ottolib@/lib \
+    --embed-file forge/lib@/lib \
     -o web/tools/pceas.js $PCEAS_SRCS
   echo "built: web/tools/pceas.js + web/tools/pceas.wasm (otto asm library embedded)"
 
@@ -123,9 +114,8 @@ elif [ "$TARGET" = "dist" ]; then
   em++ -std=gnu++11 $WASMOPT $FLAGS $DEFINES $CORE_EMFLAGS -sENVIRONMENT=web -sSINGLE_FILE=1 \
     -o build/otto-sf.js otto.cpp $CORE_SRCS build/em_trio*.o
   # forge assembler
-  stage_ottolib
   emcc -std=gnu99 $PCEAS_EMFLAGS -sENVIRONMENT=web -sSINGLE_FILE=1 \
-    --embed-file build/ottolib@/lib \
+    --embed-file forge/lib@/lib \
     -o build/pceas-sf.js $PCEAS_SRCS
   # one file
   mkdir -p dist
