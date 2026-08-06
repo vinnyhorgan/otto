@@ -1,0 +1,57 @@
+# the otto roadmap
+
+otto grows in deliberate phases: **capability first, personality second.**
+every phase ships inside the same single file, verified against the golden
+suite and the native↔wasm determinism oracle before it lands.
+
+## done
+
+- **the machine** — cycle-accurate always-SuperGrafx console (mednafen pce
+  core, vendored untouched), 60fps in the browser, save states, BRAM,
+  bit-identical native↔wasm
+- **the cart** — MCGenjin hardware profile proven end-to-end (header,
+  nonvolatile cart RAM persisting in browser and native); `.otto` container
+  format with compression, checksums, metadata (FORMAT.md)
+- **the forge** — built-in pceas assembler + the otto asm library (including
+  the full ZX0 compression loop), CodeMirror editor with hand-written
+  HuC6280 highlighting, one-click `.otto` export
+- **the eyes** — full debugger: pause, instruction step, step-over, frame
+  step with live input, registers, disassembly, memory spaces, palette and
+  VRAM tile visualizers, decoded sprite table, PC breakpoints and
+  read/write/VRAM watchpoints
+- **examples** — `cart-ram.asm` (cart profile proof), `playground.asm`
+  (sprites, input, PSG)
+
+## now
+
+1. **editor intelligence** — opcode/directive/label autocomplete, inline
+   error underlines from pceas diagnostics, click-to-jump on error lines
+2. **multi-file projects** — includes and binary/PNG assets in the forge,
+   the ZX0 asset build step, project storage, zip import/export. the gate
+   between playground programs and real games
+
+## next
+
+3. **the sound** — the music pipeline: Furnace tracker → VGM → compact
+   ZX0-compressed stream + a vsync-driven player in the otto library
+4. **eyes v3** — BAT/tilemap view, VDC register inspector, step-out
+5. **library curation** — after enough real programs are written: reshape
+   the asm library into otto's own named, documented standard library
+
+## later
+
+6. **the personality** — otto's visual identity: the page, the boot
+   experience, cart labels in a gallery, the feel. deliberately last, so it
+   wraps a finished machine
+7. **the paint & the tracker** — in-browser asset editors, replacing the
+   external-tool pipeline for those who want to never leave the page
+8. **community** — otto cart developer documentation, example gallery,
+   homebrew outreach
+
+## standing notes
+
+- cartridge-only forever; one configuration, one community (SPEC.md)
+- no new runtime dependencies anticipated: CodeMirror stays the only JS
+  library; the wasm side is frozen at mednafen + pceas + zlib
+- parked: otto.cpp code-style pass, Firefox real-hardware performance check,
+  SGX-exclusive ROMs for suite coverage
