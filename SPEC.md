@@ -84,6 +84,12 @@ the 4 MB ceiling is a deliberate constraint, not a hardware limit: it is
 bigger than chrono trigger and small enough that the whole cartridge is a
 thing you can hold in your head.
 
+one honest caveat: **the built-in assembler tops out at 1 MB today.** the
+machine accepts a 4 MB cart and runs it, but the forge cannot yet produce
+one — pceas needs its ROM limit raised, and the obvious way to do that
+(`--sf2`) breaks any program that uses `.proc` past two banks, so it needs
+doing properly rather than quickly. see ROADMAP.md.
+
 legacy cartridges are first-class citizens: commercial HuCards, the SF2′
 2.5 MB mapper, Populous-style cart RAM, and SuperGrafx cards all load and
 run. carts with their own RAM keep it in their own save slot; the machine's

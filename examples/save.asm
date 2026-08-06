@@ -7,8 +7,9 @@
 ; 2 KB, the way the PC Engine's "file cabinet" always worked.
 ;
 ; The save memory lives in bank $F7. Map it into a spare MPR and it is just
-; memory. The first 8 bytes hold the system signature "HUBM" — leave them
-; alone; your data goes after them.
+; memory. The first 16 bytes belong to the system — the "HUBM" signature and
+; the file cabinet's own header, whose free-space pointer is $8010 — so leave
+; them alone and start your data at $10, which is what SAVE_SLOT below does.
 ;
 ; This cart keeps a boot counter that survives a power cycle.
 ;

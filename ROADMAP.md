@@ -30,23 +30,28 @@ suite and the native↔wasm determinism oracle before it lands.
 2. **multi-file projects** — includes and binary/PNG assets in the forge,
    the ZX0 asset build step, project storage, zip import/export. the gate
    between playground programs and real games
+3. **raise the assembler's 1 MB ceiling** — the machine takes 4 MB carts, the
+   forge cannot make them. pceas defaults `rom_limit` to 1 MB and its `--sf2`
+   flag lifts it, but `--sf2` also lets `.proc` relocation place code past
+   `max_bank`, which fails assembly outright for any program over two banks.
+   needs a real fix, not the flag
 
 ## next
 
-3. **the sound** — the music pipeline: Furnace tracker → VGM → compact
+4. **the sound** — the music pipeline: Furnace tracker → VGM → compact
    ZX0-compressed stream + a vsync-driven player in the otto library
-4. **eyes v3** — BAT/tilemap view, VDC register inspector, step-out
-5. **library curation** — after enough real programs are written: reshape
+5. **eyes v3** — BAT/tilemap view, VDC register inspector, step-out
+6. **library curation** — after enough real programs are written: reshape
    the asm library into otto's own named, documented standard library
 
 ## later
 
-6. **the personality** — otto's visual identity: the page, the boot
+7. **the personality** — otto's visual identity: the page, the boot
    experience, cart labels in a gallery, the feel. deliberately last, so it
    wraps a finished machine
-7. **the paint & the tracker** — in-browser asset editors, replacing the
+8. **the paint & the tracker** — in-browser asset editors, replacing the
    external-tool pipeline for those who want to never leave the page
-8. **community** — otto cart developer documentation, example gallery,
+9. **community** — otto cart developer documentation, example gallery,
    homebrew outreach
 
 ## standing notes

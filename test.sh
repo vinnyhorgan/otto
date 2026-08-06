@@ -1,7 +1,7 @@
 #!/bin/bash
 # Otto regression suite.
 #
-# Two tiers:
+# Three tiers:
 #
 #   carts   Assembles every program in examples/ with otto's own assembler,
 #           boots each one headless, and compares the visible-framebuffer
@@ -82,6 +82,7 @@ const out = process.argv[2];
       preRun: [(m) => { m.ENV.PCE_INCLUDE = '/lib'; }] });
     as.FS_writeFile('/main.asm', readFileSync('examples/' + f, 'utf8'));
     let rc = 0;
+    try { as.FS.mkdir('/main.sym'); } catch (e) {}   // skip pceas's quadratic symbol dump
     try { rc = as.callMain(['--newproc', '--strip', '--raw', '--pad', 'main.asm']); }
     catch (e) { rc = e.status ?? -1; }
     if (rc !== 0) { console.error('assembly failed: ' + f); process.exit(1); }

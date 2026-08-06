@@ -759,23 +759,15 @@ int main(int argc, char** argv)
 
  const auto& dr = Otto::Espec.DisplayRect;
 
- // FNV-1a over the visible region (per-line widths): the cross-build
- // determinism oracle. The wasm build must produce this exact hash for the
- // same ROM + frame count.
- {
-  uint32 h = 2166136261u;
-  for(int y = dr.y; y < dr.y + dr.h; y++)
-  {
-   const int lw = (Otto::Espec.LineWidths[y] > 0) ? Otto::Espec.LineWidths[y] : dr.w;
-   const uint8* p = (const uint8*)(Otto::Surface->pixels + (size_t)y * Otto::Surface->pitchinpix + dr.x);
-   for(int i = 0; i < lw * 4; i++)
-    h = (h ^ p[i]) * 16777619u;
-  }
-  printf("\n[otto] framebuffer fnv1a: %08x\n", h);
- }
+ // The cross-build determinism oracle. `./test.sh oracle` runs the wasm
+ // build through the same function and requires the same answer.
+ printf("\n[otto] framebuffer fnv1a: %08x\n", VisibleHash());
 
  printf("[otto] ran %d frames, %llu master cycles (%.2f fps nominal)\n", frames, (unsigned long long)total_cycles, (double)Otto::GameInfo->fps / 65536 / 256);
- printf("[otto] DisplayRect: x=%d y=%d w=%d h=%d, first LineWidth=%d, sound frames/emuframe=%d\n", dr.x, dr.y, dr.w, dr.h, Otto::Espec.LineWidths[dr.y], Otto::Espec.SoundBufSize);
+ // LineWidths is null until a frame has actually run (`frames` may be 0)
+ printf("[otto] DisplayRect: x=%d y=%d w=%d h=%d, first LineWidth=%d, sound frames/emuframe=%d\n",
+        dr.x, dr.y, dr.w, dr.h,
+        Otto::Espec.LineWidths ? Otto::Espec.LineWidths[dr.y] : -1, Otto::Espec.SoundBufSize);
 
  WriteWAV((outdir + "/audio.wav").c_str(), all_audio, (uint32)Otto::SoundRate);
  Otto::CloseROM();
@@ -802,7 +794,9 @@ EMSCRIPTEN_KEEPALIVE int otto_load_rom(const uint8_t* data, int size, double sou
   if(!isalnum((unsigned char)c) && c != '.' && c != '-' && c != '_')
    c = '_';
 
- if(size <= 0)
+ // A null pointer is not an empty cart: without this, wasm happily memcpy'd
+ // from address 0 and reported success, running the module's own memory.
+ if(!data || size <= 0)
   return 0;
 
  // The frontend hardcodes 48000; anything wild would reach the resampler's
@@ -810,8 +804,11 @@ EMSCRIPTEN_KEEPALIVE int otto_load_rom(const uint8_t* data, int size, double sou
  if(!(sound_rate >= 8000.0 && sound_rate <= 192000.0))
   sound_rate = 48000.0;
 
+ if(!Otto::LoadROM(data, (size_t)size, base.c_str()))
+  return 0;                     // refused: leave the previous game's rate alone
+
  Otto::SoundRate = sound_rate;
- return Otto::LoadROM(data, (size_t)size, base.c_str()) ? 1 : 0;
+ return 1;
 }
 
 // An exception escaping into wasm is an unrecoverable module abort, so the
@@ -883,8 +880,17 @@ static bool DbgSteppable(void)
 
 // Address spaces: "cpu" (16-bit logical), "physical" (21-bit), "ram",
 // "pram" (VCE palette), "vram0"/"sat0" (+"vram1"/"sat1" on the 2nd VDC).
+// The largest view the eyes ever ask for is a VDC's 64 KB of VRAM.
+enum : uint32 { DBG_READ_MAX = 65536 };
+
 EMSCRIPTEN_KEEPALIVE void otto_dbg_read(const char* space, uint32 addr, uint32 len, uint8* buf)
 {
+ // len is written into the caller's buffer verbatim by every address-space
+ // handler (they mask the ADDRESS, not the length), so an oversized request
+ // walks straight off the end of the allocation with nothing to trap it.
+ if(!buf || len > DBG_READ_MAX)
+  return;
+
  if(!DbgReady() || !Otto::GameInfo->Debugger->AddressSpaces)
  {
   memset(buf, 0, len);
@@ -1018,9 +1024,10 @@ EMSCRIPTEN_KEEPALIVE void otto_dbg_step(void)
  dbg_bp_hit = false;            // a step onto a breakpoint is not a trap
 }
 
-// framebuffer access
-EMSCRIPTEN_KEEPALIVE uint8_t* otto_fb_ptr(void) { return (uint8_t*)Otto::Surface->pixels; }
-EMSCRIPTEN_KEEPALIVE int otto_fb_pitch(void) { return (int)Otto::Surface->pitchinpix * 4; }
+// framebuffer access. Guarded like the debugger exports: the page can call
+// these before any cart is chosen, and Surface does not exist until one is.
+EMSCRIPTEN_KEEPALIVE uint8_t* otto_fb_ptr(void) { return Otto::Surface ? (uint8_t*)Otto::Surface->pixels : nullptr; }
+EMSCRIPTEN_KEEPALIVE int otto_fb_pitch(void) { return Otto::Surface ? (int)Otto::Surface->pitchinpix * 4 : 0; }
 EMSCRIPTEN_KEEPALIVE int otto_display_x(void) { return Otto::Espec.DisplayRect.x; }
 EMSCRIPTEN_KEEPALIVE int otto_display_y(void) { return Otto::Espec.DisplayRect.y; }
 EMSCRIPTEN_KEEPALIVE int otto_display_w(void) { return Otto::Espec.DisplayRect.w; }

@@ -33,7 +33,7 @@
   align-items: center; justify-content: center; background: rgba(10,10,14,0.85);
   cursor: pointer; text-align: center; padding: 20px;
  }
- #overlay.drag { outline: 3px dashed #ff8c3b; outline-offset: -12px; }
+ body.drag #stage { outline: 3px dashed #ff8c3b; outline-offset: -6px; }
  #overlay.hidden { display: none; }
  #overlay b { color: #ff8c3b; }
  #status { color: #777; font-size: 13px; min-height: 20px; margin-bottom: 8px; }
@@ -90,16 +90,16 @@
   font: inherit; font-size: 13px; padding: 2px 6px;
  }
  #eyesctl .hint { color: #666; }
- #eyesgrid { display: flex; gap: 12px; align-items: flex-start; }
+ #eyesgrid { display: flex; gap: 12px; align-items: flex-start; flex-wrap: wrap; }
  #dbgregs, #dbgdis, #dbgmem {
   background: #101014; border: 1px solid #333; border-radius: 6px; padding: 10px 12px;
   font-size: 12px; line-height: 1.55; margin: 0; white-space: pre; overflow-x: auto;
  }
- #dbgdis { flex: 1; min-width: 0; }
+ #dbgdis { flex: 1 1 240px; min-width: 0; }
  #dbgdis .pcline { color: #ff8c3b; }
  #dbgdis .bpline { color: #ff6b6b; }
- #dbgmembox { display: flex; flex-direction: column; gap: 8px; }
- #dbgpal { image-rendering: pixelated; width: 256px; height: 64px; border: 1px solid #333; border-radius: 4px; }
+ #dbgmembox { display: flex; flex-direction: column; gap: 8px; flex: 1 1 240px; min-width: 0; }
+ #dbgpal { image-rendering: pixelated; width: 100%; max-width: 256px; height: 64px; border: 1px solid #333; border-radius: 4px; }
  #dbgdis span { cursor: pointer; }
  #dbgdis span:hover { background: rgba(76,201,240,0.08); }
  #dbgbplist { margin-bottom: 10px; display: flex; gap: 6px; flex-wrap: wrap; }
@@ -109,8 +109,8 @@
   font-size: 12px; padding: 1px 10px; cursor: pointer;
  }
  #dbgbplist .chip:hover { background: #3a2226; }
- #eyesbottom { display: flex; gap: 12px; margin-top: 12px; align-items: flex-start; }
- #dbgvrambox { flex: 1; min-width: 0; }
+ #eyesbottom { display: flex; gap: 12px; margin-top: 12px; align-items: flex-start; flex-wrap: wrap; }
+ #dbgvrambox { flex: 1 1 320px; min-width: 0; }
  #dbgvrambox .dbgbar { display: flex; gap: 8px; align-items: center; margin-bottom: 6px; font-size: 12px; }
  #dbgvram {
   width: 100%; image-rendering: pixelated; background: #000;
@@ -119,7 +119,7 @@
  #dbgsat {
   background: #101014; border: 1px solid #333; border-radius: 6px; padding: 10px 12px;
   font-size: 11px; line-height: 1.5; margin: 0; white-space: pre;
-  max-height: 300px; overflow: auto;
+  max-height: 300px; overflow: auto; flex: 1 1 200px; min-width: 0;
  }
  /* ---- the small print ---- */
  footer {
@@ -141,7 +141,7 @@
 
 <div id="stage">
  <canvas id="screen" width="1024" height="768"></canvas>
- <div id="overlay">
+ <div id="overlay" tabindex="0" role="button" aria-label="Load a cartridge">
   <div><b>Drop a .otto, .pce or .sgx cart here</b> or click to choose a file</div>
   <div class="keys">
    <kbd>WASD</kbd> or <kbd>&larr;&uarr;&darr;&rarr;</kbd> d-pad &nbsp; <kbd>K</kbd>/<kbd>X</kbd> I &nbsp;
@@ -612,12 +612,22 @@ function persistBRAM(base) {
 /* Full machine snapshots (mednafen SM format, ~180 KB) in IndexedDB.
    F5 = save slot, F8 = load slot (falls back to the pagehide auto-save). */
 
-const idb = () => new Promise((res, rej) => {
+// One connection for the page's lifetime. Opening a fresh one per save left
+// a live handle behind every time (they are never closed), and once enough
+// piled up a version change would block forever with nothing listening.
+let idbConn = null;
+const idb = () => (idbConn ||= new Promise((res, rej) => {
  const rq = indexedDB.open('otto', 1);
  rq.onupgradeneeded = () => rq.result.createObjectStore('states');
- rq.onsuccess = () => res(rq.result);
- rq.onerror = () => rej(rq.error);
-});
+ rq.onblocked = () => rej(new Error('save-state database is blocked by another otto tab'));
+ rq.onsuccess = () => {
+  // If another tab upgrades the schema, step out of its way instead of
+  // wedging it, and let the next call reopen.
+  rq.result.onversionchange = () => { rq.result.close(); idbConn = null; };
+  res(rq.result);
+ };
+ rq.onerror = () => { idbConn = null; rej(rq.error); };
+}));
 const idbPut = async (key, val) => {
  const db = await idb();
  return new Promise((res, rej) => {
@@ -767,6 +777,9 @@ async function pipeBytes(bytes, stream) {
  const out = new Response(new Blob([bytes]).stream().pipeThrough(stream));
  return new Uint8Array(await out.arrayBuffer());
 }
+const hasDeflateRaw = (() => {
+ try { new CompressionStream('deflate-raw'); return true; } catch (e) { return false; }
+})();
 const deflateRaw = (b) => pipeBytes(b, new CompressionStream('deflate-raw'));
 
 // Reading the whole stream and checking the size afterwards is not a limit:
@@ -856,6 +869,8 @@ async function unpackOtto(bytes) {
    // the bytes arrive, because a hostile file can declare anything.
    if (rawSize > CART_MAX)
     throw new Error(`ROM claims ${(rawSize / 1048576) | 0} MB; carts are at most 4 MB`);
+   if (!hasDeflateRaw)
+    throw new Error('this browser cannot decompress .otto carts (no deflate-raw)');
    try { rom = await inflateRaw(payload.subarray(8), CART_MAX); }
    catch (e) { throw new Error(/expands past/.test(e.message) ? e.message : 'corrupt ROM data'); }
    if (rom.length !== rawSize) throw new Error('ROM size mismatch');
@@ -995,6 +1010,9 @@ async function loadROMInner(buf, name) {
 }
 
 overlay.addEventListener('click', () => fileInput.click());
+overlay.addEventListener('keydown', (e) => {
+ if (e.code === 'Enter' || e.code === 'Space') { e.preventDefault(); fileInput.click(); }
+});
 fileInput.addEventListener('change', async () => {
  const f = fileInput.files[0];
  // Clearing the value is what makes picking the SAME file twice work: the
@@ -1006,11 +1024,14 @@ fileInput.addEventListener('change', async () => {
   catch (e) { flash(`could not read ${f.name}`); console.error(e); }
  }
 });
-addEventListener('dragover', (e) => { e.preventDefault(); overlay.classList.add('drag'); });
-addEventListener('dragleave', () => overlay.classList.remove('drag'));
+addEventListener('dragover', (e) => { e.preventDefault(); document.body.classList.add('drag'); });
+// relatedTarget is null only when the pointer actually leaves the window;
+// without this every crossing between the overlay's own children flickered
+// the outline off.
+addEventListener('dragleave', (e) => { if (!e.relatedTarget) document.body.classList.remove('drag'); });
 addEventListener('drop', async (e) => {
  e.preventDefault();
- overlay.classList.remove('drag');
+ document.body.classList.remove('drag');
  const f = e.dataTransfer.files[0];
  if (f) loadROM(await f.arrayBuffer(), f.name);
 });
@@ -1200,6 +1221,13 @@ async function forgeAssemble(src) {
  });
  as.FS_writeFile('/main.asm', src);
  let rc = 0;
+  // pceas always dumps a symbol table on the way out, and that dump sorts
+ // every symbol with an insertion sort bucketed by ROM bank — quadratic for
+ // a single-bank cart, and the dominant cost of assembling a big source
+ // (80k symbols: 10.2s with, 3.8s without). Nothing reads the file. It is
+ // skipped when it cannot be opened, so a directory in its place removes it
+ // without touching the vendored assembler. Output bytes are unchanged.
+ try { as.FS.mkdir('/main.sym'); } catch (e) {}
  try { rc = as.callMain(['--newproc', '--strip', '--raw', '--pad', 'main.asm']); }
  catch (e) { if (e.name === 'ExitStatus') rc = e.status; else throw e; }
  if (rc !== 0) return { ok: false, lines };
