@@ -41,17 +41,36 @@ about 2,500 lines in total.
 ./build.sh dist      # THE build: one self-contained dist/index.html
 ```
 
-wasm builds need emscripten; the editor bundle is committed, so node is only
-needed to rebuild it. `./test.sh` runs the regression suite: it assembles the
-programs in [examples/](examples/) with otto's own assembler and checks their
-framebuffer hashes (no ROMs needed — this tier runs in CI), then does the same
-for any commercial HuCards you have in `roms/`. the plan lives in
-[ROADMAP.md](ROADMAP.md).
+wasm builds need emscripten. `./build.sh dist` produces one file you can open
+straight from disk; the dev page (`web/index.html`) needs an http server, e.g.
+`python3 -m http.server -d web`.
+
+`./test.sh` runs the regression suite. it assembles the programs in
+[examples/](examples/) with otto's own assembler and checks their framebuffer
+hashes — that tier needs no ROMs and runs in CI, but it does need node and
+`./build.sh tools` first, since it drives the wasm assembler. then it does the
+same for any commercial HuCards you have in `roms/`. `./test.sh carts` runs
+only the first tier. the plan lives in [ROADMAP.md](ROADMAP.md).
 
 ## license
 
-otto is licensed under the GNU GPL v2 ([LICENSE](LICENSE)), as is the
-mednafen core it builds on ([core/COPYING](core/COPYING)). vendored
-components keep their own compatible licenses in their directories: the
-otto asm library is Boost 1.0, pceas carries its historical license, salvador
-is zlib/CC0, libpng and zlib their own, and CodeMirror is MIT.
+otto is copyright 2026 Vinny Horgan and licensed under the GNU GPL v2
+([LICENSE](LICENSE)), as is the mednafen core it builds on
+([core/COPYING](core/COPYING)). it comes with absolutely no warranty.
+
+vendored components keep their own compatible licenses in their directories:
+
+- **mednafen** — GPL v2 or later, vendored byte-for-byte unmodified
+- **pceas** (from HuC/MagicKit) — historical freeware terms, which upstream
+  itself describes as hard to state exactly; see
+  [forge/pceas/LICENSE.huc](forge/pceas/LICENSE.huc)
+- **the otto asm library** — Boost 1.0 (John Brandwood), except `crc16.asm`
+  and `crc32.asm`, which are Paul Guertin's from 6502.org and carry no
+  explicit grant
+- **salvador / ZX0** — zlib/CC0, bundling **divsufsort** (MIT, Yuta Mori)
+- **CodeMirror** — MIT; the notice ships inside the built bundle
+- **zlib**, **libpng**, **trio** — their own permissive licenses
+- **emscripten** — MIT / NCSA, supplies the wasm runtime in the built page
+
+the deployed page carries these notices and a written offer for the
+corresponding source, as GPL v2 section 3(b) requires.

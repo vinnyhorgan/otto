@@ -62,6 +62,22 @@ NATIVEOPT="-O2"
 WASMOPT="-Oz -flto"
 GCCFLAGS="-fno-aggressive-loop-optimizations"
 
+# Silence the vendored core's warnings. We may not touch mednafen's sources —
+# byte-identity with upstream is the point — so the noise is turned off here
+# instead, deliberately and with a reason for each:
+#
+#   #warning (-Wcpp / -W#warnings)  OwlResampler announcing that it built
+#       without AVX/SIMD. That is exactly what otto wants: the scalar path is
+#       what makes the native and wasm builds bit-identical, and `./test.sh
+#       oracle` now proves that on every push, so a compiler notice is no
+#       longer the thing keeping us honest.
+#   -Wdeprecated-literal-operator   md5.h uses the C++11 `operator"" _md5`
+#       spacing that C++23 deprecates. Cosmetic.
+#   -Wcharacter-conversion          string.cpp narrows a char32_t whose value
+#       the surrounding branch has already bounded below 0x10000.
+QUIET="-Wno-cpp"
+EMQUIET="-Wno-#warnings -Wno-deprecated-literal-operator -Wno-character-conversion"
+
 # emscripten link flags shared by the otto core builds
 CORE_EMFLAGS="-fwasm-exceptions --closure 1 -sFORCE_FILESYSTEM
  -sUSE_ZLIB=1 -sALLOW_MEMORY_GROWTH=0 -sINITIAL_MEMORY=96MB -sSTACK_SIZE=2MB
@@ -91,16 +107,16 @@ mkdir -p build
 
 if [ "$TARGET" = "native" ]; then
   for f in $TRIO_SRCS; do
-    gcc -std=gnu99 $NATIVEOPT $GCCFLAGS $FLAGS $DEFINES -c "$f" -o "build/$(basename ${f%.c}).o"
+    gcc -std=gnu99 $NATIVEOPT $GCCFLAGS $QUIET $FLAGS $DEFINES -c "$f" -o "build/$(basename ${f%.c}).o"
   done
-  g++ -std=gnu++11 $NATIVEOPT $GCCFLAGS $FLAGS $DEFINES -o build/otto-native otto.cpp $CORE_SRCS build/trio*.o -lz -lm
+  g++ -std=gnu++11 $NATIVEOPT $GCCFLAGS $QUIET $FLAGS $DEFINES -o build/otto-native otto.cpp $CORE_SRCS build/trio*.o -lz -lm
   echo "built: build/otto-native"
 
 elif [ "$TARGET" = "web" ]; then
   for f in $TRIO_SRCS; do
-    emcc -std=gnu99 $WASMOPT $FLAGS $DEFINES -c "$f" -o "build/em_$(basename ${f%.c}).o"
+    emcc -std=gnu99 $WASMOPT $EMQUIET $FLAGS $DEFINES -c "$f" -o "build/em_$(basename ${f%.c}).o"
   done
-  em++ -std=gnu++11 $WASMOPT $FLAGS $DEFINES $CORE_EMFLAGS -sENVIRONMENT=web,node \
+  em++ -std=gnu++11 $WASMOPT $EMQUIET $FLAGS $DEFINES $CORE_EMFLAGS -sENVIRONMENT=web,node \
     -o web/otto.js otto.cpp $CORE_SRCS build/em_trio*.o
   echo "built: web/otto.js + web/otto.wasm"
 
@@ -114,9 +130,9 @@ elif [ "$TARGET" = "tools" ]; then
 elif [ "$TARGET" = "dist" ]; then
   # console
   for f in $TRIO_SRCS; do
-    emcc -std=gnu99 $WASMOPT $FLAGS $DEFINES -c "$f" -o "build/em_$(basename ${f%.c}).o"
+    emcc -std=gnu99 $WASMOPT $EMQUIET $FLAGS $DEFINES -c "$f" -o "build/em_$(basename ${f%.c}).o"
   done
-  em++ -std=gnu++11 $WASMOPT $FLAGS $DEFINES $CORE_EMFLAGS -sENVIRONMENT=web -sSINGLE_FILE=1 \
+  em++ -std=gnu++11 $WASMOPT $EMQUIET $FLAGS $DEFINES $CORE_EMFLAGS -sENVIRONMENT=web -sSINGLE_FILE=1 \
     -o build/otto-sf.js otto.cpp $CORE_SRCS build/em_trio*.o
   # forge assembler
   emcc -std=gnu99 $PCEAS_EMFLAGS -sENVIRONMENT=web -sSINGLE_FILE=1 \

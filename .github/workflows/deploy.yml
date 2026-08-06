@@ -9,12 +9,10 @@ on:
 permissions:
   contents: read
 
-# never cancel an in-flight Pages deployment: killing one mid-deploy leaves a
-# stuck deployment on GitHub's side that blocks the queue for ~an hour.
-# newer pushes simply wait their turn (pending runs collapse to the newest).
-concurrency:
-  group: pages
-  cancel-in-progress: false
+# NO workflow-level concurrency. A shared group covering every trigger means
+# GitHub evicts an already-pending run whenever a newer one queues, so a main
+# push waiting behind a slow deploy can be dropped silently, without a failure.
+# The group belongs on the deploy job alone, where the real constraint is.
 
 jobs:
   build:
@@ -23,9 +21,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: mymindstorm/setup-emsdk@v14
+      # Pinned to a commit, not a tag: this third-party action installs the
+      # compiler that produces the shipped artifact, and a moved tag would
+      # silently change what we ship. (= v14)
+      - uses: mymindstorm/setup-emsdk@6ab9eb1bda2574c4ddb79809fc9247783eaf9021
         with:
           version: 6.0.5
+          actions-cache-folder: emsdk-cache
 
       # The cart tier of the suite needs the native harness and the assembler.
       - name: build harness and assembler
@@ -38,6 +40,15 @@ jobs:
       # assembler and the otto library on every push.
       - name: test
         run: ./test.sh carts
+
+      # The wasm console must produce the SAME framebuffer as the native one,
+      # bit for bit. This is the check that catches an -Oz/-flto/closure
+      # miscompile; without it the shipped build is never tested at all.
+      - name: build wasm console
+        run: ./build.sh web
+
+      - name: native vs wasm determinism oracle
+        run: ./test.sh oracle
 
       # The editor bundle is committed so the build needs no node. Prove it
       # still matches its source instead of trusting that someone rebuilt it.
@@ -58,8 +69,14 @@ jobs:
 
   deploy:
     needs: build
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    # Pages allows one deployment at a time. Never cancel one in flight:
+    # killing it mid-deploy leaves a stuck deployment on GitHub's side that
+    # blocks the queue for ~an hour.
+    concurrency:
+      group: pages
+      cancel-in-progress: false
     permissions:
       pages: write
       id-token: write

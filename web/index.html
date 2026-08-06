@@ -1,4 +1,12 @@
 <!doctype html>
+<!--
+  otto — the ultimate 8-bit console.  Copyright (C) 2026 Vinny Horgan.
+
+  This program is free software: you can redistribute it and/or modify it
+  under the terms of the GNU General Public License, version 2, as published
+  by the Free Software Foundation.  It comes with ABSOLUTELY NO WARRANTY.
+  See the footer of this page for source availability and third-party notices.
+-->
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -113,6 +121,16 @@
   font-size: 11px; line-height: 1.5; margin: 0; white-space: pre;
   max-height: 300px; overflow: auto;
  }
+ /* ---- the small print ---- */
+ footer {
+  width: min(92vw, 900px); margin: 10px 0 40px; color: #666;
+  font-size: 12px; line-height: 1.6; border-top: 1px solid #26262c; padding-top: 14px;
+ }
+ footer a { color: #888; }
+ footer a:hover { color: #ff8c3b; }
+ footer summary { cursor: pointer; color: #888; margin-top: 8px; }
+ footer .notices { margin: 8px 0 0; padding-left: 16px; }
+ footer .notices li { margin-bottom: 3px; }
 </style>
 </head>
 <body>
@@ -200,6 +218,36 @@
  </div>
  <pre id="asmlog"></pre>
 </div>
+
+<footer>
+ <div>
+  otto &copy; 2026 Vinny Horgan. otto is free software, licensed under the
+  <a href="https://www.gnu.org/licenses/old-licenses/gpl-2.0.html">GNU General Public License, version 2</a>.
+  It comes with <b>absolutely no warranty</b>, to the extent permitted by law.
+  You are welcome to redistribute it under those terms.
+ </div>
+ <div style="margin-top:8px">
+  <b>Source code.</b> This page contains software derived from mednafen, which is
+  covered by the GPL. The author offers, valid for three years from the date you
+  received this page, to give any third party a complete machine-readable copy of
+  the corresponding source code for the software in it, for no more than the cost
+  of performing the distribution &mdash; write to
+  <a href="mailto:vinnyhorgan@gmail.com">vinnyhorgan@gmail.com</a>.
+ </div>
+ <details>
+  <summary>third-party notices</summary>
+  <ul class="notices">
+   <li><b>mednafen</b> (the PC Engine core) &mdash; &copy; Mednafen Team and contributors, GPL v2 or later. Vendored unmodified.</li>
+   <li><b>pceas</b> (the assembler, from HuC/MagicKit) &mdash; &copy; David Michel, Dave Shadoff, John Brandwood and contributors; freeware, see LICENSE.huc in the sources.</li>
+   <li><b>the otto assembly library</b> &mdash; &copy; John Brandwood, Boost Software License 1.0, except <code>crc16.asm</code> and <code>crc32.asm</code>, which are by Paul Guertin (<a href="http://6502.org/source/integers/crc.htm">6502.org</a>).</li>
+   <li><b>salvador / ZX0</b> (the compressor) &mdash; &copy; Emmanuel Marty and Einar Saukas, zlib licence; bundles <b>divsufsort</b> &copy; Yuta Mori, MIT.</li>
+   <li><b>CodeMirror 6</b> (the editor) &mdash; &copy; Marijn Haverbeke and others, MIT. Full notice inside <code>otto-editor.js</code>.</li>
+   <li><b>Emscripten</b> (the toolchain runtime) &mdash; &copy; Emscripten authors, MIT / University of Illinois NCSA.</li>
+   <li><b>zlib</b> &mdash; &copy; Jean-loup Gailly and Mark Adler. <b>libpng</b> &mdash; &copy; Glenn Randers-Pehrson and contributors.</li>
+   <li><b>trio</b> &mdash; &copy; Bjorn Reese and Daniel Stenberg, ISC-style.</li>
+  </ul>
+ </details>
+</footer>
 
 <script src="vendor/otto-editor.js"></script>
 <script src="otto.js"></script>
@@ -462,17 +510,22 @@ function inputWord() {
  return buttons | pollGamepad() | (mode6 ? MODE6_BIT : 0);
 }
 
-/* ==================== BRAM + cart RAM persistence ==================== */
-/* The core reads save files from MEMFS at load and writes them back on
-   CloseGame: "<base>.sav" is the 2KB BRAM, "<base>.mg0"/".mg1" are the
-   cart's nonvolatile CS0/CS1 RAM (otto cart profile, up to 64KB each).
-   We mirror each to localStorage. */
+/* ======================= save memory persistence ===================== */
+/* The core reads "<base>.sav" from MEMFS at load and writes it back on
+   CloseGame. We mirror that file to localStorage.
+
+   otto's save memory is 2 KB and lives in the MACHINE, not the cart, so one
+   key holds it for every game — the PC Engine's shared "file cabinet".
+
+   The exception: a handful of real HuCards (Populous, the Tsushin Booster)
+   put their OWN 32 KB of RAM behind that same filename, and the core throws
+   if a .sav is not exactly the size it expects. Those carts therefore get
+   their own per-cart key, and the shared cabinet only ever holds 2 KB. Mixing
+   the two used to make one Populous save brick every other cart. */
+
+const BRAM_SIZE = 2048;
 
 let savBase = null;              // current game's file base (sanitized like otto.cpp)
-
-// otto's save memory is 2 KB and lives in the machine, not the cart, so one
-// key holds it for every game — the PC Engine's shared "file cabinet".
-const savKey = () => 'otto.bram';
 const sanitize = (name) => {
  const base = name.replace(/\.[^.]*$/, '').replace(/[^A-Za-z0-9._-]/g, '_');
  return base || 'otto';        // matches otto.cpp's empty-name fallback
@@ -487,13 +540,31 @@ function bytesToB64(bytes) {
  return btoa(s);
 }
 
-function restoreBRAM(base) {
- const b64 = localStorage.getItem(savKey());
+// How big the core will expect "<base>.sav" to be. It throws on any other
+// size, and a throw here is a failed cart load — so this MUST agree with
+// huc.cpp: Populous by its magic, the Tsushin Booster by ROM CRC, all other
+// cartridges by the machine's own 2 KB.
+const POPULOUS = [0x50, 0x4F, 0x50, 0x55, 0x4C, 0x4F, 0x55, 0x53];  // "POPULOUS"
+function expectedSavSize(bytes) {
+ if (bytes.length > 0x1F2E && POPULOUS.every((c, i) => bytes[0x1F26 + i] === c)) return 32768;
+ if (crc32(bytes) === 0x34dc65c4) return 32768;                     // Tsushin Booster
+ return BRAM_SIZE;
+}
+
+function restoreBRAM(base, size) {
+ const b64 = localStorage.getItem(size === BRAM_SIZE ? 'otto.bram' : `otto.nv.${base}`);
  if (!b64) return;
  try {
   const bin = atob(b64);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  // A save of the wrong length makes the core throw, which fails the load —
+  // so a corrupt or stale entry would brick every cart until localStorage was
+  // cleared by hand. Drop it instead.
+  if (bin.length !== size) {
+   console.warn(`ignoring save memory of ${bin.length} bytes (expected ${size})`);
+   return;
+  }
+  const bytes = new Uint8Array(size);
+  for (let i = 0; i < size; i++) bytes[i] = bin.charCodeAt(i);
   M.FS_writeFile(`/${base}.sav`, bytes);
  } catch (e) { console.warn('save memory restore failed:', e); }
 }
@@ -504,7 +575,9 @@ function persistBRAM(base) {
  try { bytes = M.FS_readFile(`/${base}.sav`); }
  catch (e) { return; }          // the only benign case: game never saved
  try {
-  localStorage.setItem(savKey(), bytesToB64(bytes));
+  // 2 KB is the machine's shared cabinet; anything else is cart-owned RAM.
+  const key = bytes.length === BRAM_SIZE ? 'otto.bram' : `otto.nv.${base}`;
+  localStorage.setItem(key, bytesToB64(bytes));
  } catch (e) {
   // quota or encoding failure: say so, never lose a save silently
   flash('could not write save memory: ' + (e.name || e));
@@ -597,6 +670,14 @@ function tick() {
  let ran = 0;
  while (audioSent - actx.currentTime < AUDIO_TARGET && ran < MAX_FRAMES_PER_TICK) {
   M._otto_run_frame(inputWord(), 0);
+  // A frame can throw inside the core (bad state, allocation failure). The
+  // machine is gone at that point; without this we would keep "running" a
+  // dead console, replaying the same audio fragment under a frozen picture.
+  if (!M._otto_alive()) {
+   cartGone('the machine stopped — see the console for why');
+   savBase = null;
+   return;
+  }
   pushAudio();
   ran++; framesSince++;
  }
@@ -645,7 +726,35 @@ async function pipeBytes(bytes, stream) {
  return new Uint8Array(await out.arrayBuffer());
 }
 const deflateRaw = (b) => pipeBytes(b, new CompressionStream('deflate-raw'));
-const inflateRaw = (b) => pipeBytes(b, new DecompressionStream('deflate-raw'));
+
+// Reading the whole stream and checking the size afterwards is not a limit:
+// the declared size in the header is attacker-controlled, so a small file can
+// still ask the browser for gigabytes before anyone notices. Consume the
+// stream in chunks and abort the moment it grows past what a cart may be.
+async function inflateRaw(bytes, limit) {
+ const rs = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+ const reader = rs.getReader();
+ const parts = [];
+ let total = 0;
+ try {
+  for (;;) {
+   const { done, value } = await reader.read();
+   if (done) break;
+   total += value.length;
+   if (total > limit) {
+    await reader.cancel();
+    throw new Error('compressed ROM expands past 4 MB');
+   }
+   parts.push(value);
+  }
+ } finally {
+  reader.releaseLock();
+ }
+ const out = new Uint8Array(total);
+ let o = 0;
+ for (const p of parts) { out.set(p, o); o += p.length; }
+ return out;
+}
 
 function isOttoCart(bytes) {          // "OTTO"
  return bytes.length >= 6 &&
@@ -700,11 +809,13 @@ async function unpackOtto(bytes) {
    const pv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
    const rawSize = pv.getUint32(0, true), crc = pv.getUint32(4, true);
    // Refuse before inflating: deflate reaches ~1000:1, so a small file can
-   // otherwise materialize a gigabyte and take the tab down with it.
+   // otherwise materialize a gigabyte and take the tab down with it. The
+   // declared size is only a courtesy — inflateRaw enforces the real cap as
+   // the bytes arrive, because a hostile file can declare anything.
    if (rawSize > CART_MAX)
     throw new Error(`ROM claims ${(rawSize / 1048576) | 0} MB; carts are at most 4 MB`);
-   try { rom = await inflateRaw(payload.subarray(8)); }
-   catch (e) { throw new Error('corrupt ROM data'); }
+   try { rom = await inflateRaw(payload.subarray(8), CART_MAX); }
+   catch (e) { throw new Error(/expands past/.test(e.message) ? e.message : 'corrupt ROM data'); }
    if (rom.length !== rawSize) throw new Error('ROM size mismatch');
    if (crc32(rom) !== crc) throw new Error('ROM checksum mismatch');
   }
@@ -721,6 +832,28 @@ async function unpackOtto(bytes) {
 // well as in the core, so a stray file can never reach the emulator.
 const CART_MIN = 8192, CART_MAX = 4 * 1024 * 1024;
 
+// Two size ranges inside 8 KB..4 MB that the HuCard loader mishandles in
+// SILENCE, so we refuse them instead of running a corrupted cart. Kept in
+// step with ValidateCart() in otto.cpp — change both together.
+function cartComplaint(b) {
+ const n = b.length;
+ if (n < CART_MIN) return `${(n / 1024) | 0} KB; carts are 8 KB to 4 MB`;
+ if (n > CART_MAX) return `${(n / 1024) | 0} KB; carts are 8 KB to 4 MB`;
+ if (n >= 4 && b[0] === 0x48 && b[1] === 0x45 && b[2] === 0x53 && b[3] === 0x4D)
+  return 'this is a HES music rip';
+ const mlen = (n + 8191) & ~8191;
+ // The SF2 bank register only comes online at 2 MB; below that a cart is
+ // mapped straight into 128 banks, so anything past the first megabyte
+ // could never be reached.
+ if (mlen > 0x100000 && mlen < 0x200000)
+  return 'between 1 MB and 2 MB, where the mapper cannot reach the upper half';
+ // 2.5 MB is the real SF2 cartridge size; the loader rounds this window DOWN
+ // to it and drops the tail.
+ if (n > 2621440 && mlen < 3145728)
+  return 'between 2.5 MB and 3 MB, where the loader would truncate it';
+ return null;
+}
+
 let loading = false;             // loadROM awaits; without this it re-enters
 
 async function loadROM(buf, name) {
@@ -729,60 +862,82 @@ async function loadROM(buf, name) {
  try {
   await loadROMInner(buf, name);
  } catch (e) {
-  romLoaded = false;
-  flash(`could not load ${name}: ${e.message || e}`);
+  cartGone(`could not load ${name}: ${e.message || e}`);
   console.error('load failed:', e);
  } finally {
   loading = false;
  }
 }
 
+// A load that got far enough to tear the old machine down leaves no console.
+// Say so AND put the overlay back, or there is no way to pick another file.
+function cartGone(msg) {
+ romLoaded = false;
+ overlay.classList.remove('hidden');
+ flash(msg);
+}
+
+// Autoplay policy: with no user gesture, resume() can stay pending forever.
+// Awaiting it unguarded would hold the `loading` lock for the rest of the
+// session and lock out every later load (this is what ?rom= used to do).
+function resumeAudio() {
+ if (!actx || actx.state === 'running') return Promise.resolve();
+ return Promise.race([
+  actx.resume().catch(() => {}),
+  new Promise((r) => setTimeout(r, 1000)),
+ ]);
+}
+
 async function loadROMInner(buf, name) {
  let bytes = ArrayBuffer.isView(buf) ? buf : new Uint8Array(buf);
  let title = null;
+ // ---- everything below this line leaves a running game untouched --------
+ // Nothing here may clear romLoaded: rejecting a stray file must not kill
+ // the console the user is playing.
  if (isOttoCart(bytes)) {
   try {
    const cart = await unpackOtto(bytes);
    bytes = cart.rom;
    if (typeof cart.meta.title === 'string') title = cart.meta.title;
   } catch (e) {
-   romLoaded = false;
    flash(`bad .otto cart: ${e.message || e}`);
    return;
   }
  }
  const shown = title || name;
 
- if (bytes.length < CART_MIN || bytes.length > CART_MAX) {
-  romLoaded = false;
-  flash(`${shown} is not an otto cart (${(bytes.length / 1024) | 0} KB; carts are 8 KB to 4 MB)`);
-  return;
- }
+ const why = cartComplaint(bytes);
+ if (why) { flash(`${shown} is not an otto cart (${why})`); return; }
 
+ // ---- past here the old machine is torn down ----------------------------
  if (!actx) await audioInit();
- await actx.resume();
- if (audioSent < actx.currentTime) audioSent = actx.currentTime;
+ await resumeAudio();
+ if (actx && audioSent < actx.currentTime) audioSent = actx.currentTime;
 
  const base = sanitize(name);
- restoreBRAM(base);              // must be in MEMFS before the core loads
+
+ // Flush the OUTGOING cart before seeding the incoming one. _otto_load_rom
+ // closes the previous machine internally, which is what writes its .sav —
+ // far too late, because the new cart has already read the shared cabinet by
+ // then and would boot from a stale copy, then overwrite the good one.
+ if (romLoaded) {
+  M._otto_close();
+  persistBRAM(savBase);
+ }
+ romLoaded = false;              // no machine until the core says otherwise
+ savBase = null;
+
+ restoreBRAM(base, expectedSavSize(bytes));   // must be in MEMFS before the core loads
 
  const ptr = M._malloc(bytes.length);
- if (!ptr) { romLoaded = false; flash(`not enough memory for ${shown}`); return; }
+ if (!ptr) { cartGone(`not enough memory for ${shown}`); return; }
  M.HEAPU8.set(bytes, ptr);
  const namePtr = M.stringToNewUTF8(base);   // extension-stripped: must match the .sav file we restore
  const ok = M._otto_load_rom(ptr, bytes.length, 48000, namePtr);
  M._free(namePtr);
  M._free(ptr);
- if (!ok) {
-  // The core tore down the previous game before failing, so there is no
-  // machine left to run. Stop the loop rather than replaying dead state.
-  romLoaded = false;
-  savBase = null;
-  flash(`failed to load ${shown}`);
-  return;
- }
+ if (!ok) { cartGone(`failed to load ${shown}`); return; }
 
- persistBRAM(savBase);           // the load closed the previous game (if any)
  savBase = base;
 
  dbgResetForNewCart();           // no stale pause, no stale breakpoints
@@ -831,7 +986,9 @@ const STARTER_SRC = `; *********************************************************
 ; machine's job: otto has 2 KB of battery-backed memory in bank $F7, shared by
 ; every cart, so nothing about saving belongs in this file.
 ;
-; Derived from John Brandwood's "hello, world" example (Boost License 1.0).
+; Derived from John Brandwood's "hello, world" example:
+;   Copyright John Brandwood 2021. Distributed under the Boost Software
+;   License, Version 1.0. See http://www.boost.org/LICENSE_1_0.txt
 ; Assembles with otto's built-in pceas and the otto assembly library.
 ;
 ; ***************************************************************************

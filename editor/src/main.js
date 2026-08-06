@@ -1,3 +1,5 @@
+// the forge's editor.  Copyright (C) 2026 Vinny Horgan.  GPL v2, no warranty.
+//
 // the forge's editor: CodeMirror 6 with a hand-written pceas/HuC6280
 // language mode and the otto theme. Exposed to the page as window.OttoEditor.
 

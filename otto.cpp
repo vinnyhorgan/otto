@@ -1,5 +1,7 @@
 /*
- otto.cpp — Otto runtime, phase 1.
+ otto.cpp — the otto runtime.
+
+ Copyright (C) 2026 Vinny Horgan.
 
  This is the single hand-written source file of Otto. Everything under
  core/mednafen/ is UNMODIFIED mednafen 1.32.1 source (the accuracy-focused
@@ -16,7 +18,7 @@
    5. The Emscripten C API for the browser runtime.
 
  Licensed under the GNU GPL v2 (see LICENSE), like the mednafen core it
- builds on.
+ builds on. This program comes with ABSOLUTELY NO WARRANTY.
 */
 
 // mednafen headers must come before any standard headers (types.h include-order rule)
@@ -301,7 +303,7 @@ void Player_Draw(MDFN_Surface* surface, MDFN_Rect* dr, int CurrentSong, int16* s
 }	// namespace Mednafen
 
 // ============================================================================
-// 2. CD-ROM subsystem stubs (HuCard-only phase 1; PCE_IsCD stays false)
+// 2. CD-ROM subsystem stubs (otto is cartridge-only; PCE_IsCD stays false)
 // ============================================================================
 
 namespace MDFN_IEN_PCE
@@ -338,6 +340,11 @@ MDFN_HIDE extern const Mednafen::MDFNGI EmulatedPCE;
 // native and wasm builds bit-identical (our cross-build determinism oracle).
 extern "C" int cputest_get_flags(void) { return 0; }
 
+// Breakpoint latch (read-and-cleared by the frontend). Defined here because
+// LoadROM resets it; the debugger exports that use it are further down.
+static bool dbg_bp_hit = false;
+static uint32 dbg_bp_pc = 0;
+
 namespace Otto
 {
 
@@ -351,6 +358,12 @@ static uint8 InputBuf[5][2];		// 5 ports x 2 bytes (gamepad bitfield)
 static double SoundRate = 48000.0;
 static bool Loaded = false;
 static bool FormatSet = false;
+// Loaded means "safe to run"; NeedsClose means "the core still holds a
+// machine that must be torn down". A frame that throws clears the first but
+// not the second — skipping CloseGame() there leaks the ROM, the VDCs and the
+// resamplers, and never flushes save memory.
+static bool NeedsClose = false;
+static uint64 FramesRun = 0;	// 0 means the CPU's event handler is not installed yet
 
 static EmulateSpecStruct Espec;
 
@@ -378,6 +391,29 @@ static bool ValidateCart(const uint8* data, size_t size, std::string* why)
  {
   *why = "cartridge too large (otto carts are at most 4 MB)";
   return false;
+ }
+
+ // Two size ranges inside 8 KB..4 MB that the HuCard loader mishandles
+ // SILENTLY. Refusing them is the only way "the cart loaded" can mean "the
+ // cart is intact". Kept in step with cartComplaint() in web/index.html.
+ {
+  const uint64 m_len = (size + 8191) & ~(uint64)8191;
+
+  // huc.cpp only installs the SF2 bank register at 2 MB; below that the ROM
+  // is mapped into 128 banks and nothing above 1 MB is addressable.
+  if(m_len > 0x100000 && m_len < 0x200000)
+  {
+   *why = "cartridge is between 1 MB and 2 MB, where the mapper cannot reach the upper half";
+   return false;
+  }
+
+  // huc.cpp rounds this window DOWN to the real SF2 size (2.5 MB) and then
+  // reads only that much, dropping the tail without an error.
+  if(size > 2621440 && m_len < 3145728)
+  {
+   *why = "cartridge is between 2.5 MB and 3 MB, where the loader would truncate it";
+   return false;
+  }
  }
 
  // HES music rips drive the core down its CD-audio path, which otto — being
@@ -412,11 +448,12 @@ static bool LoadROM(const uint8* data, size_t size, const char* fbase_hint)
    return false;
   }
 
-  if(Loaded)
+  if(NeedsClose)
   {
    if(GameInfo->CloseGame)
     GameInfo->CloseGame();
    Loaded = false;
+   NeedsClose = false;
   }
 
   otto_fbase = fbase_hint ? fbase_hint : "otto";
@@ -454,12 +491,17 @@ static bool LoadROM(const uint8* data, size_t size, const char* fbase_hint)
   GameInfo->SetInput(1, "gamepad", InputBuf[1]);
 
   FormatSet = false;
+  FramesRun = 0;
+  dbg_bp_hit = false;		// a hit latched by the previous cart is not ours
+  dbg_bp_pc = 0;
   Loaded = true;
+  NeedsClose = true;
  }
  catch(std::exception& e)
  {
   fprintf(stderr, "[otto] load failed: %s\n", e.what());
   Loaded = false;	// the core tore itself down; do not pretend otherwise
+  NeedsClose = false;
   return false;
  }
  return true;
@@ -485,13 +527,15 @@ static void RunFrame(uint32 buttons, bool skip)
  FormatSet = true;
 
  GameInfo->Emulate(&Espec);
+ FramesRun++;
 }
 
 static void CloseROM(void)
 {
- if(Loaded && GameInfo->CloseGame)
-  GameInfo->CloseGame();	// flushes BRAM/backup memory to the VFS
  Loaded = false;
+ if(NeedsClose && GameInfo && GameInfo->CloseGame)
+  GameInfo->CloseGame();	// flushes BRAM/backup memory to the VFS
+ NeedsClose = false;
 }
 
 // ---- save states: full machine snapshots via mednafen's SM format ----------
@@ -541,6 +585,21 @@ static bool LoadState(const uint8* data, size_t size)
 // ============================================================================
 // 4. Native headless harness
 // ============================================================================
+
+// FNV-1a over the visible region (per-line widths) of the current frame.
+static uint32 VisibleHash(void)
+{
+ const auto& dr = Otto::Espec.DisplayRect;
+ uint32 h = 2166136261u;
+ for(int y = dr.y; y < dr.y + dr.h; y++)
+ {
+  const int lw = (Otto::Espec.LineWidths[y] > 0) ? Otto::Espec.LineWidths[y] : dr.w;
+  const uint8* p = (const uint8*)(Otto::Surface->pixels + (size_t)y * Otto::Surface->pitchinpix + dr.x);
+  for(int i = 0; i < lw * 4; i++)
+   h = (h ^ p[i]) * 16777619u;
+ }
+ return h;
+}
 
 #ifndef __EMSCRIPTEN__
 
@@ -597,21 +656,6 @@ static void WriteWAV(const char* path, const std::vector<int16>& samples, uint32
  fwrite("data", 1, 4, fp); fwrite(&data_size, 4, 1, fp);
  fwrite(samples.data(), 1, data_size, fp);
  fclose(fp);
-}
-
-// FNV-1a over the visible region (per-line widths) of the current frame.
-static uint32 VisibleHash(void)
-{
- const auto& dr = Otto::Espec.DisplayRect;
- uint32 h = 2166136261u;
- for(int y = dr.y; y < dr.y + dr.h; y++)
- {
-  const int lw = (Otto::Espec.LineWidths[y] > 0) ? Otto::Espec.LineWidths[y] : dr.w;
-  const uint8* p = (const uint8*)(Otto::Surface->pixels + (size_t)y * Otto::Surface->pitchinpix + dr.x);
-  for(int i = 0; i < lw * 4; i++)
-   h = (h ^ p[i]) * 16777619u;
- }
- return h;
 }
 
 int main(int argc, char** argv)
@@ -781,10 +825,18 @@ EMSCRIPTEN_KEEPALIVE void otto_run_frame(uint32_t buttons, int skip)
  }
  catch(std::exception& e)
  {
+  // The machine is gone, but the core still owns it: leave NeedsClose set so
+  // the next load tears it down properly instead of leaking the ROM, the two
+  // VDCs and the resamplers, and losing whatever was in save memory.
   fprintf(stderr, "[otto] emulation stopped: %s\n", e.what());
   Otto::Loaded = false;
  }
 }
+
+// Is there still a machine to run? The frontend polls this so a core that
+// died mid-frame surfaces as a message instead of a frozen picture over a
+// looping fragment of audio.
+EMSCRIPTEN_KEEPALIVE int otto_alive(void) { return Otto::Loaded ? 1 : 0; }
 
 EMSCRIPTEN_KEEPALIVE void otto_close(void) { Otto::CloseROM(); }
 
@@ -817,6 +869,16 @@ extern "C" {
 static bool DbgReady(void)
 {
  return Otto::Loaded && Otto::GameInfo && Otto::GameInfo->Debugger;
+}
+
+// Stepping additionally needs a frame to have run. HuC6280's event handler is
+// a raw member that only VCE::RunPartial() ever installs, i.e. only Emulate()
+// does — so Run(StepMode) on a machine that has never emulated a frame calls
+// through a null pointer, and on the SECOND cart it stores through the new
+// VCE's uninitialised scanline pointer, which wasm does not even trap.
+static bool DbgSteppable(void)
+{
+ return DbgReady() && Otto::FramesRun > 0;
 }
 
 // Address spaces: "cpu" (16-bit logical), "physical" (21-bit), "ram",
@@ -873,9 +935,6 @@ EMSCRIPTEN_KEEPALIVE uint32 otto_dbg_disasm(uint32 A, char* buf)
 // runs to completion, and the frontend pauses at the frame boundary. So
 // otto_dbg_bp_pc() is precise while the register/memory views show the
 // machine at end-of-frame. Only the first trip per frame is reported.
-static bool dbg_bp_hit = false;
-static uint32 dbg_bp_pc = 0;
-
 static void DbgCPUCB(uint32 PC, bool bpoint)
 {
  if(bpoint && !dbg_bp_hit)
@@ -889,6 +948,14 @@ EMSCRIPTEN_KEEPALIVE void otto_dbg_bp_add(int type, uint32 a1, uint32 a2)
 {
  if(!DbgReady())
   return;
+
+ // The core walks the range one address at a time with its bound test INSIDE
+ // the loop, so an unclamped a2 is a multi-billion iteration hang with the
+ // page's only thread held. Addresses are 16-bit; clamp before handing over.
+ a1 &= 0xFFFF;
+ a2 &= 0xFFFF;
+ if(a2 < a1)
+  a2 = a1;
 
  Otto::GameInfo->Debugger->AddBreakPoint(type, a1, a2, true);
  Otto::GameInfo->Debugger->SetCPUCallback(DbgCPUCB, false);
@@ -935,16 +1002,19 @@ EMSCRIPTEN_KEEPALIVE uint32 otto_dbg_bp_pc(void) { return dbg_bp_pc; }
 
 EMSCRIPTEN_KEEPALIVE void otto_dbg_step(void)
 {
- if(!DbgReady())
+ if(!DbgSteppable())
   return;
 
  // continuous mode makes the core's CPUHandler sync the VCE to the exact
  // cycle before the instruction executes (it also feeds DbgCPUCB, harmless)
  Otto::GameInfo->Debugger->SetCPUCallback(DbgCPUCB, true);
  MDFN_IEN_PCE::HuCPU.Run(true);
- // hand the hook back to whoever owns it: the frontend re-arms via
- // otto_dbg_bp_add if breakpoints exist, or calls otto_dbg_watch_off
- Otto::GameInfo->Debugger->SetCPUCallback(NULL, false);
+ // Back to breakpoint-only mode. This must stay DbgCPUCB, not NULL: the core
+ // keeps its per-instruction hook installed for as long as any breakpoint
+ // exists, and only REPORTS through a non-null callback — so handing back a
+ // null one costs full stepping speed and silently stops every breakpoint.
+ // Call otto_dbg_watch_off() to genuinely detach.
+ Otto::GameInfo->Debugger->SetCPUCallback(DbgCPUCB, false);
  dbg_bp_hit = false;            // a step onto a breakpoint is not a trap
 }
 
@@ -956,6 +1026,17 @@ EMSCRIPTEN_KEEPALIVE int otto_display_y(void) { return Otto::Espec.DisplayRect.y
 EMSCRIPTEN_KEEPALIVE int otto_display_w(void) { return Otto::Espec.DisplayRect.w; }
 EMSCRIPTEN_KEEPALIVE int otto_display_h(void) { return Otto::Espec.DisplayRect.h; }
 EMSCRIPTEN_KEEPALIVE int32_t* otto_linewidths_ptr(void) { return Otto::LineWidths.data(); }
+
+// The determinism oracle (test.sh oracle). Exported rather than recomputed on
+// the JS side so the wasm and native builds are provably running the SAME
+// hash over the same pixels — a reimplementation could drift and hide exactly
+// the miscompile this exists to catch.
+EMSCRIPTEN_KEEPALIVE uint32_t otto_visible_hash(void)
+{
+ if(!Otto::Loaded || !Otto::Surface)
+  return 0;
+ return VisibleHash();
+}
 
 // audio access
 EMSCRIPTEN_KEEPALIVE int16_t* otto_sound_ptr(void) { return Otto::SoundBuf.data(); }
