@@ -14,6 +14,9 @@
       framebuffer / audio / input as flat buffers.
    4. A native headless harness (main): run N frames, dump PPM frames + WAV.
    5. The Emscripten C API for the browser runtime.
+
+ Licensed under the GNU GPL v2 (see LICENSE), like the mednafen core it
+ builds on.
 */
 
 // mednafen headers must come before any standard headers (types.h include-order rule)
