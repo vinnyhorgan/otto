@@ -43,8 +43,3 @@ jobs:
     steps:
       - id: deployment
         uses: actions/deploy-pages@v4
-        with:
-          # Pages can queue deployments for a long while on bad days; the
-          # default 10-minute timeout aborts (and cancels!) deployments that
-          # were still alive in the queue. Wait up to 45 minutes instead.
-          timeout: 2700000

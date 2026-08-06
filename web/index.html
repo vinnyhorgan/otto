@@ -126,11 +126,11 @@
  <div id="overlay">
   <div><b>Drop a .otto, .pce or .sgx cart here</b> or click to choose a file</div>
   <div class="keys">
-   <kbd>&larr;&uarr;&darr;&rarr;</kbd> d-pad &nbsp; <kbd>X</kbd> I &nbsp; <kbd>Z</kbd> II &nbsp;
-   <kbd>Shift</kbd> Select &nbsp; <kbd>Enter</kbd> Run
+   <kbd>WASD</kbd> or <kbd>&larr;&uarr;&darr;&rarr;</kbd> d-pad &nbsp; <kbd>K</kbd>/<kbd>X</kbd> I &nbsp;
+   <kbd>J</kbd>/<kbd>Z</kbd> II &nbsp; <kbd>Shift</kbd> Select &nbsp; <kbd>Enter</kbd> Run
   </div>
   <div class="keys">
-   <kbd>A</kbd><kbd>S</kbd><kbd>D</kbd><kbd>F</kbd> III&ndash;VI &nbsp; <kbd>M</kbd> 2/6-button switch &nbsp;
+   <kbd>U</kbd><kbd>I</kbd><kbd>O</kbd><kbd>P</kbd> III&ndash;VI &nbsp; <kbd>M</kbd> 2/6-button switch &nbsp;
    <kbd>F5</kbd> save state &nbsp; <kbd>F8</kbd> load state
   </div>
  </div>
@@ -156,6 +156,7 @@
   <span class="hint">$</span><input id="dbgbpaddr" size="5" maxlength="4" spellcheck="false">
   <button id="dbgbpset">add</button>
   <button id="dbgbpclr">clear all</button>
+  <label class="hint"><input type="checkbox" id="dbglive" checked> live</label>
   <span id="dbgstate" class="hint">running</span>
  </div>
  <div id="dbgbplist"></div>
@@ -178,8 +179,12 @@
   <div id="dbgvrambox">
    <div class="dbgbar">
     <select id="dbgvdc"><option>vram0</option><option>vram1</option></select>
+    <select id="dbgvmode">
+     <option value="bg">bg tiles</option>
+     <option value="spr">sprite cels</option>
+    </select>
     <span class="hint">pal</span><input id="dbgvpal" size="2" value="0" spellcheck="false">
-    <span class="hint">all 2048 tiles as 8x8 &middot; 16x16 sprite cels appear as quadrants</span>
+    <span class="hint" id="dbgvhint">all 2048 8x8 bg tiles &middot; BAT and sprite areas look scrambled here</span>
    </div>
    <canvas id="dbgvram" width="512" height="256"></canvas>
   </div>
@@ -207,7 +212,10 @@ let M = null;                    // emscripten module
 let romLoaded = false;
 let buttons = 0;
 
-const AUDIO_TARGET = 0.10;       // seconds of buffered audio to maintain
+// Seconds of buffered audio to keep ahead. This IS the input latency: every
+// frame we emulate is heard/seen this far in the future. 60ms (~3.5 frames)
+// is responsive while still absorbing a GC pause or a slow browser tick.
+const AUDIO_TARGET = 0.06;
 const MAX_FRAMES_PER_TICK = 5;
 
 const statusEl = document.getElementById('status');
@@ -286,21 +294,26 @@ function glInit(fbw, fbh) {
  gl.bindVertexArray(gl.createVertexArray());
 }
 
+let fbView = null, lwView = null;   // cached heap views (heap never grows)
+
 function present() {
  const fbPtr = M._otto_fb_ptr();
  const lwPtr = M._otto_linewidths_ptr();
  const dx = M._otto_display_x(), dy = M._otto_display_y();
  const dw = M._otto_display_w(), dh = M._otto_display_h();
 
+ if (!fbView || fbView.byteOffset !== fbPtr)
+  fbView = new Uint8Array(M.HEAPU8.buffer, fbPtr, FBW * FBH * 4);
+ if (!lwView || lwView.byteOffset !== lwPtr)
+  lwView = new Int32Array(M.HEAPU8.buffer, lwPtr, FBH);
+
  gl.activeTexture(gl.TEXTURE0);
  gl.bindTexture(gl.TEXTURE_2D, fbTex);
  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
- gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, FBW, FBH, gl.RGBA, gl.UNSIGNED_BYTE,
-                  new Uint8Array(M.HEAPU8.buffer, fbPtr, FBW * FBH * 4));
+ gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, FBW, FBH, gl.RGBA, gl.UNSIGNED_BYTE, fbView);
  gl.activeTexture(gl.TEXTURE1);
  gl.bindTexture(gl.TEXTURE_2D, lwTex);
- gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, FBH, 1, gl.RED_INTEGER, gl.INT,
-                  new Int32Array(M.HEAPU8.buffer, lwPtr, FBH));
+ gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, FBH, 1, gl.RED_INTEGER, gl.INT, lwView);
 
  gl.uniform4i(drLoc, dx, dy, dw, dh);
  gl.viewport(0, 0, canvas.width, canvas.height);
@@ -380,9 +393,15 @@ const MODE6_BIT = 1 << 12;
 let mode6 = false;               // Duo-RX pads have a physical 2/6 switch; M toggles
 
 const KEYMAP = {
- KeyX: 0, KeyZ: 1, ShiftLeft: 2, ShiftRight: 2, Enter: 3,
- ArrowUp: 4, ArrowRight: 5, ArrowDown: 6, ArrowLeft: 7,
- KeyA: 8, KeyS: 9, KeyD: 10, KeyF: 11,
+ KeyK: 0, KeyX: 0,              // I
+ KeyJ: 1, KeyZ: 1,              // II
+ ShiftLeft: 2, ShiftRight: 2,   // Select
+ Enter: 3,                      // Run
+ ArrowUp: 4, KeyW: 4,
+ ArrowRight: 5, KeyD: 5,
+ ArrowDown: 6, KeyS: 6,
+ ArrowLeft: 7, KeyA: 7,
+ KeyU: 8, KeyI: 9, KeyO: 10, KeyP: 11,   // III-VI
 };
 addEventListener('keydown', (e) => {
  // typing in the eyes' text fields never hits the pad; its buttons pass
@@ -550,6 +569,10 @@ let lastFpsT = 0, framesSince = 0, fps = 0;
 function tick() {
  requestAnimationFrame(tick);
  if (!romLoaded || !actx || dbgPaused) return;
+
+ // never fast-forward to make up lost time (hidden tab, long GC pause):
+ // drop it instead, or the game runs at 3x speed until the deficit clears
+ if (audioSent < actx.currentTime) audioSent = actx.currentTime;
 
  // audio-driven pacing: top the buffer up to AUDIO_TARGET seconds ahead
  let ran = 0;
@@ -979,6 +1002,7 @@ let dbgPaused = false;
 let dbgBPs = [];                 // active breakpoints: {type, addr}
 const BPTYPE = { 3: 'pc', 1: 'read', 2: 'write', 6: 'vram-r', 7: 'vram-w' };
 let dbgBuf = 0, dbgMemBuf = 0, dbgVramBuf = 0;   // wasm scratch, allocated on first use
+let dbgVramImg = null, dbgVramPix = null;        // reused ImageData for the tile view
 
 const hex = (v, w) => v.toString(16).toUpperCase().padStart(w, '0');
 
@@ -1028,23 +1052,52 @@ function dbgRenderVRAM() {
  M._otto_dbg_read(sp, palRow * 32, 32, dbgMemBuf);
  M._free(sp);
  const pw = new Uint16Array(M.HEAPU8.buffer.slice(dbgMemBuf, dbgMemBuf + 32));
- const lut = Array.from(pw, (w) => [((w >> 3) & 7) * 36, ((w >> 6) & 7) * 36, (w & 7) * 36]);
+ // packed ABGR32 so the decode writes one word per pixel instead of four bytes
+ const lut = new Uint32Array(16);
+ for (let i = 0; i < 16; i++) {
+  const w = pw[i];
+  lut[i] = 0xFF000000 | ((w & 7) * 36) << 16 | (((w >> 6) & 7) * 36) << 8 | (((w >> 3) & 7) * 36);
+ }
+
+ const mode = document.getElementById('dbgvmode').value;
+ document.getElementById('dbgvhint').textContent = mode === 'bg'
+  ? 'all 2048 8x8 bg tiles · BAT and sprite areas look scrambled here'
+  : 'all 512 16x16 sprite cels · bg areas look scrambled here';
 
  const ctx = document.getElementById('dbgvram').getContext('2d');
- const img = ctx.createImageData(512, 256);
- for (let t = 0; t < 2048; t++) {
-  const base = t * 32, tx = (t & 63) * 8, ty = (t >> 6) * 8;
-  for (let row = 0; row < 8; row++) {
-   const p0 = vram[base + row * 2], p1 = vram[base + row * 2 + 1];
-   const p2 = vram[base + 16 + row * 2], p3 = vram[base + 16 + row * 2 + 1];
-   let o = ((ty + row) * 512 + tx) * 4;
-   for (let x = 7; x >= 0; x--, o += 4) {
-    const c = lut[((p0 >> x) & 1) | ((p1 >> x) & 1) << 1 | ((p2 >> x) & 1) << 2 | ((p3 >> x) & 1) << 3];
-    img.data[o] = c[0]; img.data[o + 1] = c[1]; img.data[o + 2] = c[2]; img.data[o + 3] = 255;
+ if (!dbgVramImg) {
+  dbgVramImg = ctx.createImageData(512, 256);
+  dbgVramPix = new Uint32Array(dbgVramImg.data.buffer);
+ }
+ const px = dbgVramPix;
+ if (mode === 'bg') {
+  // BG CHR: 32 bytes per 8x8 tile; words 0-7 = planes 0/1, 8-15 = planes 2/3
+  for (let t = 0; t < 2048; t++) {
+   const base = t * 32, tx = (t & 63) * 8, ty = (t >> 6) * 8;
+   for (let row = 0; row < 8; row++) {
+    const p0 = vram[base + row * 2], p1 = vram[base + row * 2 + 1];
+    const p2 = vram[base + 16 + row * 2], p3 = vram[base + 16 + row * 2 + 1];
+    let o = (ty + row) * 512 + tx;
+    for (let x = 7; x >= 0; x--, o++)
+     px[o] = lut[((p0 >> x) & 1) | ((p1 >> x) & 1) << 1 | ((p2 >> x) & 1) << 2 | ((p3 >> x) & 1) << 3];
+   }
+  }
+ } else {
+  // sprite cels: 128 bytes per 16x16; 16 words per plane, planes sequential
+  for (let s = 0; s < 512; s++) {
+   const base = s * 128, sx = (s & 31) * 16, sy = (s >> 5) * 16;
+   for (let row = 0; row < 16; row++) {
+    const w0 = vram[base + row * 2] | (vram[base + row * 2 + 1] << 8);
+    const w1 = vram[base + 32 + row * 2] | (vram[base + 32 + row * 2 + 1] << 8);
+    const w2 = vram[base + 64 + row * 2] | (vram[base + 64 + row * 2 + 1] << 8);
+    const w3 = vram[base + 96 + row * 2] | (vram[base + 96 + row * 2 + 1] << 8);
+    let o = (sy + row) * 512 + sx;
+    for (let x = 15; x >= 0; x--, o++)
+     px[o] = lut[((w0 >> x) & 1) | ((w1 >> x) & 1) << 1 | ((w2 >> x) & 1) << 2 | ((w3 >> x) & 1) << 3];
    }
   }
  }
- ctx.putImageData(img, 0, 0);
+ ctx.putImageData(dbgVramImg, 0, 0);
 }
 
 /* -- sprite table: the 64 SAT entries, decoded -- */
@@ -1221,14 +1274,25 @@ document.getElementById('dbgbpclr').addEventListener('click', () => {
 });
 
 document.getElementById('dbgvdc').addEventListener('change', dbgRefresh);
+document.getElementById('dbgvmode').addEventListener('change', dbgRefresh);
 document.getElementById('dbgvpal').addEventListener('change', dbgRefresh);
 document.getElementById('dbgspace').addEventListener('change', dbgRefresh);
 document.getElementById('dbgmemaddr').addEventListener('change', dbgRefresh);
 
-// live-ish view while running: light refresh twice a second when open
+// live view while running: cheap sections at 10Hz so values feel alive, the
+// heavy VRAM decode (~130k pixels) only once a second so it never janks the
+// game. everything refreshes in full the moment you pause or step.
+let dbgLiveTick = 0;
 setInterval(() => {
- if (!eyesEl.classList.contains('hidden') && romLoaded && !dbgPaused) dbgRefresh();
-}, 500);
+ if (eyesEl.classList.contains('hidden') || !romLoaded || !M || dbgPaused) return;
+ if (!document.getElementById('dbglive').checked) return;   // frozen: zero cost
+ dbgLiveTick++;
+ dbgRenderRegs();
+ dbgRenderMem();
+ dbgRenderDisasm();
+ if (dbgLiveTick % 3 === 0) { dbgRenderPalette(); dbgRenderSAT(); }
+ if (dbgLiveTick % 10 === 0) dbgRenderVRAM();
+}, 100);
 
 /* ============================== boot ================================= */
 
