@@ -411,11 +411,20 @@ registerProcessor('otto-sink', OttoSink);
 `;
 
 async function audioInit() {
- actx = new AudioContext({ sampleRate: 48000 });
- const url = URL.createObjectURL(new Blob([WORKLET_SRC], { type: 'application/javascript' }));
- await actx.audioWorklet.addModule(url);
- workletNode = new AudioWorkletNode(actx, 'otto-sink', { outputChannelCount: [2] });
- workletNode.connect(actx.destination);
+ try {
+  actx = new AudioContext({ sampleRate: 48000 });
+  const url = URL.createObjectURL(new Blob([WORKLET_SRC], { type: 'application/javascript' }));
+  await actx.audioWorklet.addModule(url);
+  workletNode = new AudioWorkletNode(actx, 'otto-sink', { outputChannelCount: [2] });
+  workletNode.connect(actx.destination);
+ } catch (e) {
+  // Leaving a live context with no worklet behind is worse than having no
+  // audio: the next load skips this function (it only tests actx), nothing
+  // ever advances the audio clock, and the pacing loop free-runs at 200+ fps.
+  try { if (actx) actx.close(); } catch (_) {}
+  actx = null; workletNode = null;
+  throw e;
+ }
 }
 
 function pushAudio() {
@@ -454,7 +463,13 @@ const KEYMAP = {
 addEventListener('keydown', (e) => {
  // typing in the eyes' text fields never hits the pad; its buttons pass
  // keys through so you can steer the game while frame-stepping
- if (e.target.closest && e.target.closest('#eyes') && e.target.matches('input, select')) return;
+ if (e.target.closest && e.target.closest('#eyes')) {
+  if (e.target.matches('input, select')) return;
+  // The eyes' buttons deliberately pass keys through, so you can steer the
+  // game while frame-stepping — but Enter and Space have to keep working as
+  // "activate the focused button", or a keyboard user cannot press it twice.
+  if (e.target.matches('button') && (e.code === 'Enter' || e.code === 'Space')) return;
+ }
  const forgeTarget = e.target.closest && e.target.closest('#forge');
  if (forgeTarget) {
   // Keys inside the forge never reach the pad. The editor binds Ctrl+Enter
@@ -465,19 +480,27 @@ addEventListener('keydown', (e) => {
   }
   return;
  }
+ // A shortcut is not a button press. Without this, Ctrl+S pressed Down and
+ // swallowed Save Page, and on macOS the keyup for a Cmd-held key is never
+ // delivered at all, so the direction stayed stuck until the next blur.
+ if (e.ctrlKey || e.metaKey || e.altKey) return;
+
  if (e.code === 'KeyM' && !e.repeat) {
   mode6 = !mode6;
   flash(`pad mode: ${mode6 ? '6-button' : '2-button'}`);
   e.preventDefault();
   return;
  }
- if (e.code === 'F5') { e.preventDefault(); if (!e.repeat) saveStateSlot(); return; }
- if (e.code === 'F8') { e.preventDefault(); if (!e.repeat) loadStateSlot(); return; }
+ // Only claim the state keys when there is a machine to snapshot; otherwise
+ // F5 would swallow the browser's reload and do nothing in its place.
+ if (e.code === 'F5' && romLoaded) { e.preventDefault(); if (!e.repeat) saveStateSlot(); return; }
+ if (e.code === 'F8' && romLoaded) { e.preventDefault(); if (!e.repeat) loadStateSlot(); return; }
  if (e.code in KEYMAP) { buttons |= 1 << KEYMAP[e.code]; e.preventDefault(); }
 });
 addEventListener('keyup', (e) => {
  if (e.target.closest && (e.target.closest('#forge') ||
      (e.target.closest('#eyes') && e.target.matches('input, select')))) return;
+ if (e.ctrlKey || e.metaKey || e.altKey) return;
  if (e.code in KEYMAP) { buttons &= ~(1 << KEYMAP[e.code]); e.preventDefault(); }
 });
 
@@ -646,12 +669,28 @@ async function loadStateSlot() {
 
 // closing the page: auto-snapshot the machine, close the game (flushes BRAM
 // to MEMFS), and mirror BRAM. The IndexedDB write is best-effort here.
+let cartWasClosed = false;
+
 addEventListener('pagehide', () => {
+ flushForgeSrc();
  if (!romLoaded) return;
  const snap = snapshotState();
  if (snap) idbPut(`auto.${savBase}`, snap).catch(() => {});
  M._otto_close();
  persistBRAM(savBase);
+ // The machine is gone. pagehide is not always the end of the page — it also
+ // fires on the way into the back/forward cache — so record that, or a
+ // restored tab keeps painting and re-posting audio for a console that is
+ // no longer there.
+ romLoaded = false;
+ cartWasClosed = true;
+});
+
+addEventListener('pageshow', (e) => {
+ if (!e.persisted || !cartWasClosed) return;
+ cartWasClosed = false;
+ overlay.classList.remove('hidden');
+ flash('the console was put away when you left — load a cart to start again');
 });
 
 /* ============================ main loop ============================== */
@@ -683,8 +722,11 @@ function tick() {
  }
  if (ran > 0) present();
 
- // an armed breakpoint fired mid-frame: freeze at the frame boundary
- if (dbgBPs.length && M._otto_dbg_bp_hit()) {
+ // Read the latch every tick, armed or not: leaving it set means the NEXT
+ // breakpoint you arm reports an instant hit at a stale PC — possibly from
+ // the previous cart.
+ const bpHit = M._otto_dbg_bp_hit();
+ if (dbgBPs.length && bpHit) {
   eyesEl.classList.remove('hidden');
   dbgSetPaused(true);
   flash(`breakpoint hit @ $${hex(M._otto_dbg_bp_pc(), 4)}`);
@@ -954,8 +996,15 @@ async function loadROMInner(buf, name) {
 
 overlay.addEventListener('click', () => fileInput.click());
 fileInput.addEventListener('change', async () => {
- if (fileInput.files[0])
-  loadROM(await fileInput.files[0].arrayBuffer(), fileInput.files[0].name);
+ const f = fileInput.files[0];
+ // Clearing the value is what makes picking the SAME file twice work: the
+ // input fires nothing when the selection is unchanged, which is exactly the
+ // thing you do after a failed load.
+ fileInput.value = '';
+ if (f) {
+  try { await loadROM(await f.arrayBuffer(), f.name); }
+  catch (e) { flash(`could not read ${f.name}`); console.error(e); }
+ }
 });
 addEventListener('dragover', (e) => { e.preventDefault(); overlay.classList.add('drag'); });
 addEventListener('dragleave', () => overlay.classList.remove('drag'));
@@ -966,6 +1015,19 @@ addEventListener('drop', async (e) => {
  if (f) loadROM(await f.arrayBuffer(), f.name);
 });
 
+
+// Writing the forge's source to localStorage. Called on a debounce while
+// typing and again on pagehide, so a navigation cannot eat the last edits.
+// `??` above rather than `||` on purpose: an empty document is a document,
+// and `||` used to resurrect the starter cart over it on the next reload.
+function flushForgeSrc() {
+ if (typeof editor === 'undefined' || !editor) return;
+ try {
+  localStorage.setItem('otto.forge.src', editor.getValue());
+ } catch (e) {
+  flash('could not save your source: ' + (e.name || e));
+ }
+}
 
 /* ============================== the forge ============================ */
 /* otto's built-in assembler: pceas compiled to wasm, with the otto asm
@@ -1101,10 +1163,10 @@ my_font:	incbin	"font8x8-ascii-bold-short.dat"
 let srcSaveT = 0;
 const editor = OttoEditor.create({
  parent: srcEl,
- doc: localStorage.getItem('otto.forge.src') || STARTER_SRC,
+ doc: localStorage.getItem('otto.forge.src') ?? STARTER_SRC,
  onChange: () => {
   clearTimeout(srcSaveT);
-  srcSaveT = setTimeout(() => localStorage.setItem('otto.forge.src', editor.getValue()), 500);
+  srcSaveT = setTimeout(flushForgeSrc, 500);
  },
  onSubmit: () => assembleAndRun(),
 });
@@ -1433,6 +1495,8 @@ function dbgResetForNewCart() {
  dbgBPs = [];
  document.getElementById('dbgbplist').innerHTML = '';
  if (dbgPaused) dbgSetPaused(false);
+ M._otto_dbg_bp_hit();           // drain: a hit latched by the old cart is not ours
+ M._otto_dbg_watch_off();        // and leave the core's hook detached
 }
 
 function dbgToggleBP(type, addr) {
@@ -1477,8 +1541,10 @@ dbgStepIBtn.addEventListener('click', () => {
 dbgStepFBtn.addEventListener('click', () => {
  if (!dbgPaused) return;
  M._otto_run_frame(inputWord(), 0);   // held keys steer the frame
+ if (!M._otto_alive()) { cartGone('the machine stopped — see the console for why'); return; }
  pushAudio();
  present();
+ M._otto_dbg_bp_hit();               // stepping past a breakpoint is not a trap
  dbgSetPaused(true);
 });
 

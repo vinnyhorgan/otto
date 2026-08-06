@@ -22,10 +22,11 @@ variants. software uses the subset it needs.
 
 - **32 KB work RAM** (linear, banks $F8–$FB)
 - **2 KB battery-backed save RAM** (BRAM, bank $F7, `HUBM` format) — built
-  into the machine, always present, shared by every cartridge. saves live in
-  the console the way they did on the PC Engine: one file cabinet, every game
-  writing into it. map bank $F7 and it is just memory; the first 8 bytes are
-  the system signature, your data goes after them
+  into the machine, present for every otto cart, shared by all of them. saves
+  live in the console the way they did on the PC Engine: one file cabinet,
+  every game writing into it. map bank $F7 and it is just memory. the first
+  16 bytes belong to the system — `HUBM` plus the cabinet's own header — so
+  start your data at $10
 
 ## video
 
@@ -48,32 +49,45 @@ variants. software uses the subset it needs.
 
 ## input
 
-- **5 controller ports** (multitap built in)
+- **one controller port.** otto is a single-player machine today. the core
+  has the PC Engine's multitap and mouse behind it, but otto wires neither,
+  and a spec should describe the machine that exists
 - standard controller: the 6-button pad — d-pad + **I II III IV V VI** +
   Select + Run, with a 2/6-button compatibility switch for legacy software
-- mouse supported
 
 ## cartridge — the otto cart
 
 an otto cart is a **raw HuCard ROM image, 8 KB to 4 MB**. that is the whole
-format. no header, no magic number, no declared hardware, no options — the
-cartridge is ROM and nothing else, and every otto cart is the same kind of
-thing as every other.
+format. you write no header and declare no hardware — the cartridge is ROM
+and nothing else, and every otto cart is the same kind of thing as every
+other.
 
-- **up to 1 MB** maps straight into the address space, no banking
-- **above 1 MB** the cartridge uses the standard SF2 bank register at $1FF0,
-  the same mapper Street Fighter II′ shipped on — 512 KB banks paged into the
-  upper window, up to the 4 MB ceiling
+- **up to 1 MB** maps straight into the address space, no banking. 384 KB and
+  512 KB images use the mirrored bank layouts those HuCards shipped with
+- **2 MB and above** uses the standard SF2 bank register at $1FF0, the same
+  mapper Street Fighter II′ shipped on — 512 KB banks paged into the upper
+  window, up to the 4 MB ceiling
+- **between 1 MB and 2 MB nothing loads.** the bank register only comes online
+  at 2 MB, so a cart in that gap could never reach its own upper half. otto
+  refuses it rather than run half a cartridge. the same goes for the sliver
+  between 2.5 MB and 3 MB, which the loader would quietly truncate
 - **carts do not save.** saving is the machine's job (see *memory*), so a save
   belongs to the player, not to the cartridge
+
+two pieces of legacy HuCard behaviour survive in the loader, and you should
+know about them even though no otto cart should ever meet them: an image whose
+size has bit 9 set is treated as having a 512-byte copier header and is loaded
+from offset 512, and the bytes `MCGENJIN` at $1FD0 or `POPULOUS` at $1F26 make
+the machine configure itself for those cartridges' hardware.
 
 the 4 MB ceiling is a deliberate constraint, not a hardware limit: it is
 bigger than chrono trigger and small enough that the whole cartridge is a
 thing you can hold in your head.
 
-legacy cartridges are first-class citizens: every commercial HuCard, the
-SF2′ 2.5 MB mapper, Populous-style cart RAM, and SuperGrafx cards all load
-and run.
+legacy cartridges are first-class citizens: commercial HuCards, the SF2′
+2.5 MB mapper, Populous-style cart RAM, and SuperGrafx cards all load and
+run. carts with their own RAM keep it in their own save slot; the machine's
+2 KB cabinet is only ever the machine's.
 
 ## compatibility statement
 
