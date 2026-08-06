@@ -3,12 +3,11 @@ name: deploy
 on:
   push:
     branches: [main]
+  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 # never cancel an in-flight Pages deployment: killing one mid-deploy leaves a
 # stuck deployment on GitHub's side that blocks the queue for ~an hour.
@@ -20,6 +19,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -27,16 +27,42 @@ jobs:
         with:
           version: 6.0.5
 
-      - name: build wasm
+      # The cart tier of the suite needs the native harness and the assembler.
+      - name: build harness and assembler
+        run: |
+          ./build.sh native
+          ./build.sh tools
+
+      # Assembles examples/ with otto's own assembler, boots each cart, and
+      # compares framebuffer hashes. Needs no ROMs, so it guards the core, the
+      # assembler and the otto library on every push.
+      - name: test
+        run: ./test.sh carts
+
+      # The editor bundle is committed so the build needs no node. Prove it
+      # still matches its source instead of trusting that someone rebuilt it.
+      - name: verify editor bundle is current
+        run: |
+          cd editor
+          npm ci
+          npm run build
+          git diff --exit-code ../web/vendor/otto-editor.js
+
+      - name: build dist
         run: ./build.sh dist
 
       - uses: actions/upload-pages-artifact@v3
+        if: github.event_name != 'pull_request'
         with:
           path: dist
 
   deploy:
     needs: build
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

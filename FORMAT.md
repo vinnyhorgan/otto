@@ -7,6 +7,10 @@ the community shares. It wraps the raw cart image with compression, integrity
 checking, and metadata, while staying trivially simple to parse. Plain `.pce`
 and `.sgx` images load forever; `.otto` is the format with a label on it.
 
+`.otto` is a **distribution** format, unwrapped by the console before the
+emulator sees it. The headless harness (`build/otto-native`) takes raw ROM
+images only.
+
 ## Layout
 
 All integers are little-endian.
@@ -41,9 +45,10 @@ only changes if parsing itself changes.
 | 8      | …    | ROM image, raw deflate (`deflate-raw`)     |
 
 The decompressed payload is **exactly the cart image the console sees**: a raw
-HuCard-layout ROM, and for otto carts one carrying the MCGenjin hardware
-header at `0x1FD0` (which declares ROM size and on-cart RAM to the machine —
-see SPEC.md). Loaders must verify both the size and the CRC.
+HuCard-layout ROM of 8 KB to 4 MB, with no header of any kind (see SPEC.md).
+Loaders must verify the size and the CRC, and must refuse a declared size
+outside the cartridge range *before* decompressing — deflate reaches roughly
+1000:1, so an unchecked size lets a small file expand into a gigabyte.
 
 Deflate was chosen because it is free on every side: zlib is already linked
 into the console core, and browsers decode it natively via

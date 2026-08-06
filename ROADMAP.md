@@ -9,9 +9,10 @@ suite and the native↔wasm determinism oracle before it lands.
 - **the machine** — cycle-accurate always-SuperGrafx console (mednafen pce
   core, vendored untouched), 60fps in the browser, save states, BRAM,
   bit-identical native↔wasm
-- **the cart** — MCGenjin hardware profile proven end-to-end (header,
-  nonvolatile cart RAM persisting in browser and native); `.otto` container
-  format with compression, checksums, metadata (FORMAT.md)
+- **the cart** — one fixed format: a raw ROM image up to 4 MB, no header,
+  with saving done by the machine's built-in 2 KB battery RAM (shared by every
+  cart, as on the PC Engine); `.otto` container format with compression,
+  checksums, metadata (FORMAT.md)
 - **the forge** — built-in pceas assembler + the otto asm library (including
   the full ZX0 compression loop), CodeMirror editor with hand-written
   HuC6280 highlighting, one-click `.otto` export
@@ -19,8 +20,8 @@ suite and the native↔wasm determinism oracle before it lands.
   step with live input, registers, disassembly, memory spaces, palette and
   VRAM tile visualizers, decoded sprite table, PC breakpoints and
   read/write/VRAM watchpoints
-- **examples** — `cart-ram.asm` (cart profile proof), `playground.asm`
-  (sprites, input, PSG)
+- **examples** — `save.asm` (battery-backed saving), `playground.asm`
+  (sprites, input, PSG); both are golden-hashed by the suite on every push
 
 ## now
 

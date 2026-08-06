@@ -433,6 +433,11 @@ addEventListener('keyup', (e) => {
  if (e.code in KEYMAP) { buttons &= ~(1 << KEYMAP[e.code]); e.preventDefault(); }
 });
 
+// Losing focus means we will never see the keyup, so a held direction would
+// stay held forever. Release everything whenever focus or visibility goes.
+addEventListener('blur', () => { buttons = 0; });
+addEventListener('visibilitychange', () => { if (document.hidden) buttons = 0; });
+
 function pollGamepad() {
  const gp = navigator.getGamepads && navigator.getGamepads()[0];
  if (!gp) return 0;
@@ -465,31 +470,45 @@ function inputWord() {
 
 let savBase = null;              // current game's file base (sanitized like otto.cpp)
 
-const SAVE_EXTS = ['sav', 'mg0', 'mg1'];
-const savKey = (base, ext) =>
- ext === 'sav' ? `otto.bram.${base}` : `otto.${ext}.${base}`;
-const sanitize = (name) => name.replace(/\.[^.]*$/, '').replace(/[^A-Za-z0-9._-]/g, '_');
+// otto's save memory is 2 KB and lives in the machine, not the cart, so one
+// key holds it for every game — the PC Engine's shared "file cabinet".
+const savKey = () => 'otto.bram';
+const sanitize = (name) => {
+ const base = name.replace(/\.[^.]*$/, '').replace(/[^A-Za-z0-9._-]/g, '_');
+ return base || 'otto';        // matches otto.cpp's empty-name fallback
+};
+
+// Chunked so it can never hit the argument-count limit that String.fromCharCode
+// spreads run into (which used to throw and get silently swallowed).
+function bytesToB64(bytes) {
+ let s = '';
+ for (let i = 0; i < bytes.length; i += 8192)
+  s += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+ return btoa(s);
+}
 
 function restoreBRAM(base) {
- for (const ext of SAVE_EXTS) {
-  const b64 = localStorage.getItem(savKey(base, ext));
-  if (!b64) continue;
-  try {
-   const bin = atob(b64);
-   const bytes = new Uint8Array(bin.length);
-   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-   M.FS_writeFile(`/${base}.${ext}`, bytes);
-  } catch (e) { console.warn(`${ext} restore failed:`, e); }
- }
+ const b64 = localStorage.getItem(savKey());
+ if (!b64) return;
+ try {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  M.FS_writeFile(`/${base}.sav`, bytes);
+ } catch (e) { console.warn('save memory restore failed:', e); }
 }
 
 function persistBRAM(base) {
  if (!base) return;
- for (const ext of SAVE_EXTS) {
-  try {
-   const bytes = M.FS_readFile(`/${base}.${ext}`);
-   localStorage.setItem(savKey(base, ext), btoa(String.fromCharCode(...bytes)));
-  } catch (e) { /* file absent: game does not use this memory */ }
+ let bytes;
+ try { bytes = M.FS_readFile(`/${base}.sav`); }
+ catch (e) { return; }          // the only benign case: game never saved
+ try {
+  localStorage.setItem(savKey(), bytesToB64(bytes));
+ } catch (e) {
+  // quota or encoding failure: say so, never lose a save silently
+  flash('could not write save memory: ' + (e.name || e));
+  console.error('save memory persist failed:', e);
  }
 }
 
@@ -673,10 +692,17 @@ async function unpackOtto(bytes) {
   const payload = bytes.subarray(o, o + len);
   o += len;
   if (type === 'META') {
+   if (len > 64 * 1024) throw new Error('metadata chunk absurdly large');
    try { meta = JSON.parse(dec.decode(payload)); } catch (e) { meta = {}; }
   } else if (type === 'ROM ') {
+   if (rom) throw new Error('duplicate ROM chunk');
+   if (len < 8) throw new Error('short ROM chunk');
    const pv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
    const rawSize = pv.getUint32(0, true), crc = pv.getUint32(4, true);
+   // Refuse before inflating: deflate reaches ~1000:1, so a small file can
+   // otherwise materialize a gigabyte and take the tab down with it.
+   if (rawSize > CART_MAX)
+    throw new Error(`ROM claims ${(rawSize / 1048576) | 0} MB; carts are at most 4 MB`);
    try { rom = await inflateRaw(payload.subarray(8)); }
    catch (e) { throw new Error('corrupt ROM data'); }
    if (rom.length !== rawSize) throw new Error('ROM size mismatch');
@@ -684,13 +710,34 @@ async function unpackOtto(bytes) {
   }
   // unknown chunk types are skipped: forward compatible
  }
+ if (o !== bytes.length) throw new Error('truncated cart (trailing bytes)');
  if (!rom) throw new Error('no ROM chunk');
  return { rom, meta };
 }
 
 /* ============================ ROM loading ============================ */
 
+// otto carts are 8 KB to 4 MB (SPEC.md). Anything else is refused here as
+// well as in the core, so a stray file can never reach the emulator.
+const CART_MIN = 8192, CART_MAX = 4 * 1024 * 1024;
+
+let loading = false;             // loadROM awaits; without this it re-enters
+
 async function loadROM(buf, name) {
+ if (loading) { flash('still loading the last cart'); return; }
+ loading = true;
+ try {
+  await loadROMInner(buf, name);
+ } catch (e) {
+  romLoaded = false;
+  flash(`could not load ${name}: ${e.message || e}`);
+  console.error('load failed:', e);
+ } finally {
+  loading = false;
+ }
+}
+
+async function loadROMInner(buf, name) {
  let bytes = ArrayBuffer.isView(buf) ? buf : new Uint8Array(buf);
  let title = null;
  if (isOttoCart(bytes)) {
@@ -699,11 +746,18 @@ async function loadROM(buf, name) {
    bytes = cart.rom;
    if (typeof cart.meta.title === 'string') title = cart.meta.title;
   } catch (e) {
-   statusEl.textContent = `bad .otto cart: ${e.message || e}`;
+   romLoaded = false;
+   flash(`bad .otto cart: ${e.message || e}`);
    return;
   }
  }
  const shown = title || name;
+
+ if (bytes.length < CART_MIN || bytes.length > CART_MAX) {
+  romLoaded = false;
+  flash(`${shown} is not an otto cart (${(bytes.length / 1024) | 0} KB; carts are 8 KB to 4 MB)`);
+  return;
+ }
 
  if (!actx) await audioInit();
  await actx.resume();
@@ -713,15 +767,25 @@ async function loadROM(buf, name) {
  restoreBRAM(base);              // must be in MEMFS before the core loads
 
  const ptr = M._malloc(bytes.length);
+ if (!ptr) { romLoaded = false; flash(`not enough memory for ${shown}`); return; }
  M.HEAPU8.set(bytes, ptr);
  const namePtr = M.stringToNewUTF8(base);   // extension-stripped: must match the .sav file we restore
  const ok = M._otto_load_rom(ptr, bytes.length, 48000, namePtr);
  M._free(namePtr);
  M._free(ptr);
- if (!ok) { statusEl.textContent = `failed to load ${shown}`; return; }
+ if (!ok) {
+  // The core tore down the previous game before failing, so there is no
+  // machine left to run. Stop the loop rather than replaying dead state.
+  romLoaded = false;
+  savBase = null;
+  flash(`failed to load ${shown}`);
+  return;
+ }
 
  persistBRAM(savBase);           // the load closed the previous game (if any)
  savBase = base;
+
+ dbgResetForNewCart();           // no stale pause, no stale breakpoints
 
  romLoaded = true;
  overlay.classList.add('hidden');
@@ -761,6 +825,11 @@ const logEl = document.getElementById('asmlog');
 const STARTER_SRC = `; ***************************************************************************
 ;
 ; welcome.asm — the otto starter cart
+;
+; An otto cart is a raw ROM image, up to 4 MB. No header, no magic number,
+; nothing to declare — what you assemble here IS the cartridge. Saving is the
+; machine's job: otto has 2 KB of battery-backed memory in bank $F7, shared by
+; every cart, so nothing about saving belongs in this file.
 ;
 ; Derived from John Brandwood's "hello, world" example (Boost License 1.0).
 ; Assembles with otto's built-in pceas and the otto assembly library.
@@ -940,15 +1009,23 @@ function forgeMeta(src) {
 }
 
 let assembling = false;
+// name a forged cart after its ;otto title, so two projects don't share
+// one save slot (and one project keeps its own across rebuilds)
+function forgeCartName(src) {
+ const t = forgeMeta(src).title;
+ return ((t || 'forge').replace(/[^A-Za-z0-9._-]+/g, '_')) + '.pce';
+}
+
 async function assembleAndRun() {
  if (assembling) return;
  assembling = true;
  logEl.textContent = 'assembling…';
  try {
-  const res = await forgeAssemble(editor.getValue());
+  const src = editor.getValue();
+  const res = await forgeAssemble(src);
   if (!res.ok) { showAsmErrors(res.lines); return; }
   logEl.textContent = `ok — ${res.cart.length} byte cart`;
-  await loadROM(res.cart, 'forge.pce');
+  await loadROM(res.cart, forgeCartName(src));
  } catch (e) {
   logEl.textContent = 'forge error: ' + e;
  } finally {
@@ -1192,6 +1269,15 @@ function dbgSyncBPs() {
  }
 }
 
+// A new cartridge is a new machine: drop the pause, drop the breakpoints
+// (the core wipes its own PC breakpoint table on load, so keeping the chips
+// would leave the UI and the core disagreeing about what is armed).
+function dbgResetForNewCart() {
+ dbgBPs = [];
+ document.getElementById('dbgbplist').innerHTML = '';
+ if (dbgPaused) dbgSetPaused(false);
+}
+
 function dbgToggleBP(type, addr) {
  const i = dbgBPs.findIndex((b) => b.type === type && b.addr === addr);
  if (i >= 0) dbgBPs.splice(i, 1);
@@ -1226,6 +1312,7 @@ dbgPauseBtn.addEventListener('click', () => { if (romLoaded) dbgSetPaused(!dbgPa
 dbgStepIBtn.addEventListener('click', () => {
  if (!dbgPaused) return;
  M._otto_dbg_step();
+ dbgSyncBPs();            // stepping drops the hook; re-arm only what is armed
  present();               // partial raster: the frame so far, as drawn
  dbgSetPaused(true);      // refresh labels + views
 });
@@ -1247,15 +1334,20 @@ dbgStepOBtn.addEventListener('click', () => {
  const next = M._otto_dbg_disasm(pc, dbgBuf);
  const op = M.UTF8ToString(dbgBuf).trim().split(/\s+/)[0].toUpperCase();
  if (op === 'JSR' || op === 'BSR') {
+  // Bounded by wall-clock, not instruction count: a subroutine that parks in
+  // a wait loop would otherwise freeze the tab for minutes with no way out.
   const sp0 = M._otto_dbg_reg(4);
-  let n = 0;
-  do { M._otto_dbg_step(); n++; }
-  while (n < 1000000 &&
-         !(M._otto_dbg_reg(0) === next && M._otto_dbg_reg(4) >= sp0));
-  if (n >= 1000000) flash('step over: still inside after 1M instructions');
+  const deadline = performance.now() + 250;
+  let n = 0, done = false;
+  while (performance.now() < deadline) {
+   M._otto_dbg_step(); n++;
+   if (M._otto_dbg_reg(0) === next && M._otto_dbg_reg(4) >= sp0) { done = true; break; }
+  }
+  if (!done) flash(`step over: still inside after ${n} instructions — press again`);
  } else {
   M._otto_dbg_step();
  }
+ dbgSyncBPs();
  present();
  dbgSetPaused(true);
 });
@@ -1308,7 +1400,7 @@ OttoModule().then((mod) => {
   fetch(romURL)
    .then((r) => { if (!r.ok) throw new Error(r.status); return r.arrayBuffer(); })
    .then((b) => loadROM(b, romURL.split('/').pop()))
-   .catch((e) => { statusEl.textContent = `could not fetch ${romURL}: ${e}`; });
+   .catch((e) => { flash(`could not fetch ${romURL}: ${e}`); });
  }
 }).catch((err) => {
  statusEl.textContent = 'core failed to load: ' + err;

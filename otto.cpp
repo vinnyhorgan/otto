@@ -108,6 +108,17 @@ static const std::map<std::string, std::string>& SettingsTable()
   { "pce.resamp_quality",      "3" },
   { "pce.resamp_rate_error",   "0.0000009" },
   { "pce.vramsize",            "32768" },
+  // Settings on code paths otto never takes (CD audio mixing, state
+  // compression, VFS safety checks). They are here so that a path we
+  // failed to anticipate degrades into a default instead of abort()ing —
+  // which, in wasm, would kill the module outright.
+  { "pce.cdpsgvolume",         "100" },
+  { "pce.cddavolume",          "100" },
+  { "pce.adpcmvolume",         "100" },
+  { "pce.adpcmextraprec",      "0" },
+  { "pce.disable_bram_cd",     "0" },
+  { "filesys.state_comp_level", "6" },
+  { "filesys.untrusted_fip_check", "1" },
  };
  return tbl;
 }
@@ -346,10 +357,61 @@ static EmulateSpecStruct Espec;
 // Gamepad bit order (must match PCE_GamepadIDII in pce/input/gamepad.cpp):
 //  0:I 1:II 2:Select 3:Run 4:Up 5:Right 6:Down 7:Left 8:III 9:IV 10:V 11:VI 12:mode(6-button)
 
+// The otto cartridge (see SPEC.md): a raw HuCard ROM image, 8 KB to 4 MB.
+// Nothing else loads. Everything here is checked BEFORE the core sees the
+// data, because the core's failure modes for malformed images are CPU traps
+// and abort()s, neither of which is survivable in wasm.
+enum : size_t { OTTO_CART_MIN = 8192, OTTO_CART_MAX = 4 * 1024 * 1024 };
+
+static bool ValidateCart(const uint8* data, size_t size, std::string* why)
+{
+ // A file whose size is exactly 512 (or any multiple-of-512 remainder of 0)
+ // is read by the core as a bare copier header wrapping an empty ROM, which
+ // ends in a division by zero. Bound the size first and it cannot happen.
+ if(size < OTTO_CART_MIN)
+ {
+  *why = "cartridge too small (otto carts are at least 8 KB)";
+  return false;
+ }
+
+ if(size > OTTO_CART_MAX)
+ {
+  *why = "cartridge too large (otto carts are at most 4 MB)";
+  return false;
+ }
+
+ // HES music rips drive the core down its CD-audio path, which otto — being
+ // cartridge-only — has neither the hardware nor the settings for.
+ if(size >= 4 && !memcmp(data, "HESM", 4))
+ {
+  *why = "this is a HES music rip, not a cartridge";
+  return false;
+ }
+
+ // .otto is a distribution container (FORMAT.md); the browser unwraps it
+ // before we ever see it. Emulating the compressed bytes would "work" and
+ // produce nonsense, so say what it is instead.
+ if(size >= 4 && !memcmp(data, "OTTO", 4))
+ {
+  *why = "this is a .otto container, not a raw cartridge image";
+  return false;
+ }
+
+ return true;
+}
+
 static bool LoadROM(const uint8* data, size_t size, const char* fbase_hint)
 {
  try
  {
+  std::string why;
+
+  if(!ValidateCart(data, size, &why))
+  {
+   fprintf(stderr, "[otto] refused: %s\n", why.c_str());
+   return false;
+  }
+
   if(Loaded)
   {
    if(GameInfo->CloseGame)
@@ -397,6 +459,7 @@ static bool LoadROM(const uint8* data, size_t size, const char* fbase_hint)
  catch(std::exception& e)
  {
   fprintf(stderr, "[otto] load failed: %s\n", e.what());
+  Loaded = false;	// the core tore itself down; do not pretend otherwise
   return false;
  }
  return true;
@@ -439,8 +502,12 @@ static bool SaveState(std::vector<uint8>& out)
   return false;
  try
  {
-  MemoryStream ms(65536, -1);
+  // NOT MemoryStream(65536, -1): that form pre-sizes the buffer to 64 KB
+  // WITHOUT zeroing it, so a state smaller than that would hand uninitialized
+  // heap to the frontend (which writes it straight to IndexedDB).
+  MemoryStream ms(65536);
   MDFNSS_SaveSM(&ms);
+  ms.truncate(ms.tell());
   out.assign(ms.map(), ms.map() + ms.size());
  }
  catch(std::exception& e)
@@ -691,13 +758,32 @@ EMSCRIPTEN_KEEPALIVE int otto_load_rom(const uint8_t* data, int size, double sou
   if(!isalnum((unsigned char)c) && c != '.' && c != '-' && c != '_')
    c = '_';
 
+ if(size <= 0)
+  return 0;
+
+ // The frontend hardcodes 48000; anything wild would reach the resampler's
+ // allocator inside the first frame, i.e. long after this call returned.
+ if(!(sound_rate >= 8000.0 && sound_rate <= 192000.0))
+  sound_rate = 48000.0;
+
  Otto::SoundRate = sound_rate;
  return Otto::LoadROM(data, (size_t)size, base.c_str()) ? 1 : 0;
 }
 
+// An exception escaping into wasm is an unrecoverable module abort, so the
+// frame loop — the one export called 60 times a second — swallows and stops
+// instead. A machine that has thrown is not a machine we can keep running.
 EMSCRIPTEN_KEEPALIVE void otto_run_frame(uint32_t buttons, int skip)
 {
- Otto::RunFrame(buttons, skip != 0);
+ try
+ {
+  Otto::RunFrame(buttons, skip != 0);
+ }
+ catch(std::exception& e)
+ {
+  fprintf(stderr, "[otto] emulation stopped: %s\n", e.what());
+  Otto::Loaded = false;
+ }
 }
 
 EMSCRIPTEN_KEEPALIVE void otto_close(void) { Otto::CloseROM(); }
@@ -724,23 +810,43 @@ extern "C" {
 
 // All access goes through the DebuggerInfoStruct function pointers the core
 // registers on the game info (avoids reaching for hidden-visibility symbols).
+//
+// EVERY export below must survive being called with no cartridge loaded: the
+// eyes panel is reachable before a ROM is chosen, and a null GameInfo deref
+// is a wasm trap that kills the module for the rest of the session.
+static bool DbgReady(void)
+{
+ return Otto::Loaded && Otto::GameInfo && Otto::GameInfo->Debugger;
+}
 
 // Address spaces: "cpu" (16-bit logical), "physical" (21-bit), "ram",
 // "pram" (VCE palette), "vram0"/"sat0" (+"vram1"/"sat1" on the 2nd VDC).
 EMSCRIPTEN_KEEPALIVE void otto_dbg_read(const char* space, uint32 addr, uint32 len, uint8* buf)
 {
+ if(!DbgReady() || !Otto::GameInfo->Debugger->AddressSpaces)
+ {
+  memset(buf, 0, len);
+  return;
+ }
+
  for(const auto& as : *Otto::GameInfo->Debugger->AddressSpaces)
   if(as.name == space)
   {
    as.GetAddressSpaceBytes(as.name.c_str(), addr, len, buf);
    return;
   }
+
+ memset(buf, 0, len);	// unknown space: defined output, not stale garbage
 }
 
 // Registers: 0:PC 1:A 2:X 3:Y 4:SP 5:P 6-13:MPR0-7 (HuC6280::GSREG_*,
 // resolved through the "CPU" register group).
 EMSCRIPTEN_KEEPALIVE uint32 otto_dbg_reg(uint32 id)
 {
+ if(!DbgReady() || !Otto::GameInfo->Debugger->RegGroups ||
+    Otto::GameInfo->Debugger->RegGroups->empty())
+  return 0;
+
  return (*Otto::GameInfo->Debugger->RegGroups)[0]->GetRegister(id, NULL, 0);
 }
 
@@ -748,13 +854,25 @@ EMSCRIPTEN_KEEPALIVE uint32 otto_dbg_reg(uint32 id)
 // returns the address of the next instruction.
 EMSCRIPTEN_KEEPALIVE uint32 otto_dbg_disasm(uint32 A, char* buf)
 {
+ if(!DbgReady())
+ {
+  buf[0] = 0;
+  return A & 0xFFFF;
+ }
+
  uint32 a = A & 0xFFFF;
  Otto::GameInfo->Debugger->Disassemble(a, 0xFFFFFFFF, buf);
  return a;
 }
 
-// Exact-PC breakpoint trap. Types are mednafen's BPOINT_* (debug.h):
+// Breakpoints. Types are mednafen's BPOINT_* (debug.h):
 // 1=read 2=write 3=PC 4=io-read 5=io-write 6=aux-read(vram/pram) 7=aux-write.
+//
+// The PC is captured exactly, at the instruction that tripped, but the
+// machine is NOT frozen there: the callback records and returns, the frame
+// runs to completion, and the frontend pauses at the frame boundary. So
+// otto_dbg_bp_pc() is precise while the register/memory views show the
+// machine at end-of-frame. Only the first trip per frame is reported.
 static bool dbg_bp_hit = false;
 static uint32 dbg_bp_pc = 0;
 
@@ -769,19 +887,30 @@ static void DbgCPUCB(uint32 PC, bool bpoint)
 
 EMSCRIPTEN_KEEPALIVE void otto_dbg_bp_add(int type, uint32 a1, uint32 a2)
 {
+ if(!DbgReady())
+  return;
+
  Otto::GameInfo->Debugger->AddBreakPoint(type, a1, a2, true);
  Otto::GameInfo->Debugger->SetCPUCallback(DbgCPUCB, false);
 }
 
 EMSCRIPTEN_KEEPALIVE void otto_dbg_bp_flush(int type)
 {
+ if(!DbgReady())
+  return;
+
  Otto::GameInfo->Debugger->FlushBreakPoints(type);
 }
 
-// Drop the CPU callback entirely (call after clearing the last breakpoint,
-// so the core removes its per-instruction hook and runs at full speed).
+// Drop the CPU callback entirely (call after clearing the last breakpoint, or
+// after a step, so the core removes its per-instruction hook and runs at full
+// speed again — leaving it installed costs ~65%, and once a breakpoint has
+// fired the core latches it into continuous mode, which costs ~80%).
 EMSCRIPTEN_KEEPALIVE void otto_dbg_watch_off(void)
 {
+ if(!DbgReady())
+  return;
+
  Otto::GameInfo->Debugger->SetCPUCallback(NULL, false);
 }
 
@@ -806,11 +935,16 @@ EMSCRIPTEN_KEEPALIVE uint32 otto_dbg_bp_pc(void) { return dbg_bp_pc; }
 
 EMSCRIPTEN_KEEPALIVE void otto_dbg_step(void)
 {
+ if(!DbgReady())
+  return;
+
  // continuous mode makes the core's CPUHandler sync the VCE to the exact
  // cycle before the instruction executes (it also feeds DbgCPUCB, harmless)
  Otto::GameInfo->Debugger->SetCPUCallback(DbgCPUCB, true);
  MDFN_IEN_PCE::HuCPU.Run(true);
- Otto::GameInfo->Debugger->SetCPUCallback(DbgCPUCB, false);
+ // hand the hook back to whoever owns it: the frontend re-arms via
+ // otto_dbg_bp_add if breakpoints exist, or calls otto_dbg_watch_off
+ Otto::GameInfo->Debugger->SetCPUCallback(NULL, false);
  dbg_bp_hit = false;            // a step onto a breakpoint is not a trap
 }
 

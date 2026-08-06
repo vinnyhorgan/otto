@@ -80,6 +80,7 @@ done
 PCEAS_SRCS="$PCEAS_SRCS $(ls forge/pceas/pngreadwrite/*.c) $(ls forge/pceas/salvador/*.c)"
 
 PCEAS_EMFLAGS="-Oz -flto --closure 1 -sFORCE_FILESYSTEM
+ -fwrapv -fno-strict-aliasing -DNDEBUG
  -sMODULARIZE -sEXPORT_NAME=PceasModule
  -sEXPORTED_RUNTIME_METHODS=callMain,FS,FS_writeFile,FS_readFile,ENV
  -sINVOKE_RUN=0 -sEXIT_RUNTIME=0 -sALLOW_MEMORY_GROWTH=1
@@ -123,21 +124,31 @@ elif [ "$TARGET" = "dist" ]; then
   # one file
   mkdir -p dist
   python3 - <<'EOF'
-html = open('web/index.html').read()
-otto_js = open('build/otto-sf.js').read()
-pceas_js = open('build/pceas-sf.js').read()
-editor_js = open('web/vendor/otto-editor.js').read()
-for js in (otto_js, pceas_js, editor_js):
-    assert '</script' not in js.lower(), 'glue contains </script>, cannot inline safely'
-marker = '<script src="otto.js"></script>'
-assert marker in html, 'script marker not found in web/index.html'
-html = html.replace(marker, '<script>' + pceas_js + '</script>\n<script>' + otto_js + '</script>')
-edmarker = '<script src="vendor/otto-editor.js"></script>'
-assert edmarker in html, 'editor script marker not found in web/index.html'
-html = html.replace(edmarker, '<script>' + editor_js + '</script>')
-open('dist/index.html', 'w').write(html)
 import os
-print('dist/index.html: %d bytes' % os.path.getsize('dist/index.html'))
+
+def need(cond, msg):          # not assert: python3 -O would delete it
+    if not cond:
+        raise SystemExit('dist: ' + msg)
+
+html = open('web/index.html', encoding='utf-8').read()
+otto_js = open('build/otto-sf.js', encoding='utf-8').read()
+pceas_js = open('build/pceas-sf.js', encoding='utf-8').read()
+editor_js = open('web/vendor/otto-editor.js', encoding='utf-8').read()
+
+for name, js in (('core', otto_js), ('pceas', pceas_js), ('editor', editor_js)):
+    need('</script' not in js.lower(), name + ' contains </script>, cannot inline safely')
+    need(len(js) > 50000, name + ' blob is implausibly small (%d bytes) — stale build?' % len(js))
+
+for marker, blob in (('<script src="otto.js"></script>', '<script>' + pceas_js + '</script>\n<script>' + otto_js + '</script>'),
+                     ('<script src="vendor/otto-editor.js"></script>', '<script>' + editor_js + '</script>')):
+    need(html.count(marker) == 1, 'expected exactly one %r, found %d' % (marker, html.count(marker)))
+    html = html.replace(marker, blob)
+
+need('src="' not in html, 'inlined page still references an external script')
+open('dist/index.html', 'w', encoding='utf-8').write(html)
+size = os.path.getsize('dist/index.html')
+need(size > 500000, 'dist/index.html is implausibly small (%d bytes)' % size)
+print('dist/index.html: %d bytes' % size)
 EOF
   echo "built: dist/index.html (single file: console + forge)"
 

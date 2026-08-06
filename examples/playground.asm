@@ -3,7 +3,7 @@
 ; playground.asm — the first interactive otto program
 ;
 ; A sprite you steer with the d-pad; button I plays a PSG square blip.
-; Exercises: otto cart header, sprites + auto SATB-DMA, per-frame input,
+; Exercises: sprites + auto SATB-DMA, per-frame input,
 ; direct PSG programming — the core loop of any otto game.
 ;
 ; ***************************************************************************
@@ -20,9 +20,6 @@ CHR_0x20	=	CHR_ZERO + 32
 
 SPR_VRAM	=	$1000			; 16x16 pattern (after the font).
 SPR_CODE	=	SPR_VRAM >> 5
-
-__trampolineptr	=	$FFCF			; Keep .proc thunks below the
-						; otto cart header at $FFD0.
 
 		include "bare-startup.asm"
 
@@ -102,9 +99,9 @@ bare_main:	call	init_256x224		; Initialize VDC & VRAM.
 
 		; Instructions.
 
-		lda	#<(24*64 + 5)
+		lda	#<(24*64 + 2)
 		sta	<_di + 0
-		lda	#>(24*64 + 5)
+		lda	#>(24*64 + 2)
 		sta	<_di + 1
 		call	vdc_di_to_mawr
 		cly
@@ -237,18 +234,3 @@ spr_pal:	dw	$0000,$01FF,$0170,$0000,$0000,$0000,$0000,$0000
 		dw	$0000,$0000,$0000,$0000,$0000,$0000,$0000,$0000
 
 my_font:	incbin	"font8x8-ascii-bold-short.dat"
-
-; ***************************************************************************
-; The otto cart header (MCGenjin declaration at ROM offset $1FD0).
-; ***************************************************************************
-
-		.code
-		.bank	0
-		.org	$FFD0
-
-		db	"MCGENJIN"		; Magic.
-		db	$00			; Mapper revision.
-		db	$01			; ROM size in 256KB pages.
-		db	$00			; Region (0 = don't care).
-		db	$00			; CS0: unused.
-		db	$00			; CS1: unused.

@@ -21,8 +21,11 @@ variants. software uses the subset it needs.
 ## memory
 
 - **32 KB work RAM** (linear, banks $F8–$FB)
-- **2 KB battery-backed save RAM** (BRAM, bank $F7, `HUBM` format) — built in,
-  always present
+- **2 KB battery-backed save RAM** (BRAM, bank $F7, `HUBM` format) — built
+  into the machine, always present, shared by every cartridge. saves live in
+  the console the way they did on the PC Engine: one file cabinet, every game
+  writing into it. map bank $F7 and it is just memory; the first 8 bytes are
+  the system signature, your data goes after them
 
 ## video
 
@@ -52,14 +55,23 @@ variants. software uses the subset it needs.
 
 ## cartridge — the otto cart
 
-otto carts use the **MCGenjin** mapper profile (`MCGENJIN` magic at $1FD0):
+an otto cart is a **raw HuCard ROM image, 8 KB to 4 MB**. that is the whole
+format. no header, no magic number, no declared hardware, no options — the
+cartridge is ROM and nothing else, and every otto cart is the same kind of
+thing as every other.
 
-- **ROM: up to 4 MB** (32 megabits), bank-switched in 256 KB pages
-- **two chip-select devices**, each optionally:
-  - cart RAM (8 KB and up, power of two)
-  - **nonvolatile** cart RAM (battery-backed on-cart saves)
+- **up to 1 MB** maps straight into the address space, no banking
+- **above 1 MB** the cartridge uses the standard SF2 bank register at $1FF0,
+  the same mapper Street Fighter II′ shipped on — 512 KB banks paged into the
+  upper window, up to the 4 MB ceiling
+- **carts do not save.** saving is the machine's job (see *memory*), so a save
+  belongs to the player, not to the cartridge
 
-legacy cartridges are first-class citizens: plain HuCards (≤ 1 MB), the
+the 4 MB ceiling is a deliberate constraint, not a hardware limit: it is
+bigger than chrono trigger and small enough that the whole cartridge is a
+thing you can hold in your head.
+
+legacy cartridges are first-class citizens: every commercial HuCard, the
 SF2′ 2.5 MB mapper, Populous-style cart RAM, and SuperGrafx cards all load
 and run.
 
