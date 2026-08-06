@@ -20,6 +20,9 @@ core/mednafen/pce/hes.cpp
 core/mednafen/pce/input.cpp
 core/mednafen/pce/mcgenjin.cpp
 core/mednafen/pce/tsushin.cpp
+core/mednafen/pce/debug.cpp
+core/mednafen/pce/dis6280.cpp
+core/mednafen/debug.cpp
 core/mednafen/pce/input/gamepad.cpp
 core/mednafen/pce/input/mouse.cpp
 core/mednafen/pce/input/tsushinkb.cpp
@@ -53,7 +56,7 @@ core/trio/triostr.c
 core/trio/trionan.c
 "
 
-DEFINES="-DLSB_FIRST -DMEDNAFEN_VERSION=\\\"1.32.1\\\" -DMEDNAFEN_VERSION_NUMERIC=0x00103201 -DMDFN_PSS_STYLE=1 -DHAVE_MKDIR -DHAVE_FSTAT -DHAVE_LSEEK -DHAVE_FTRUNCATE -DHAVE_UNLINK -DMDFN_DISABLE_PICPIE_ERRWARN -DNDEBUG"
+DEFINES="-DLSB_FIRST -DMEDNAFEN_VERSION=\\\"1.32.1\\\" -DMEDNAFEN_VERSION_NUMERIC=0x00103201 -DMDFN_PSS_STYLE=1 -DHAVE_MKDIR -DHAVE_FSTAT -DHAVE_LSEEK -DHAVE_FTRUNCATE -DHAVE_UNLINK -DMDFN_DISABLE_PICPIE_ERRWARN -DNDEBUG -DWANT_DEBUGGER -DICONV_CONST="
 FLAGS="-fwrapv -fsigned-char -fno-strict-aliasing -Icore"
 NATIVEOPT="-O2"
 WASMOPT="-Oz -flto"

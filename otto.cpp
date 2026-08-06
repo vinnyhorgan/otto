@@ -18,6 +18,7 @@
 
 // mednafen headers must come before any standard headers (types.h include-order rule)
 #include <mednafen/mednafen.h>
+#include <mednafen/debug.h>
 #include <mednafen/general.h>
 #include <mednafen/state.h>
 #include <mednafen/movie.h>
@@ -237,6 +238,10 @@ void SCSICD_SetDisc(bool tray_open, CDInterface* cdif, bool no_emu_side_effects)
 {
 }
 
+void SCSICD_SetLog(void (*logfunc)(const char*, const char*, ...))
+{
+}
+
 MDFNFILE::MDFNFILE(VirtualFS* vfs, const std::string& path, const std::vector<FileExtensionSpecStruct>& known_ext, const char* purpose, int* monocomp_double_ext)
 {
  throw MDFN_Error(0, "otto is a cartridge-only console.");
@@ -356,6 +361,7 @@ static bool LoadROM(const uint8* data, size_t size, const char* fbase_hint)
 
   GameInfo.reset(new MDFNGI(EmulatedPCE));
   MDFNGameInfo = GameInfo.get();
+  MDFNDBG_Init();		// clear debugger address-space/register tables
 
   GameFile gf =
   {
@@ -369,6 +375,7 @@ static bool LoadROM(const uint8* data, size_t size, const char* fbase_hint)
   };
 
   GameInfo->Load(&gf);
+  MDFNDBG_PostGameLoad();	// wire the tables onto GameInfo->Debugger
 
   // Fixed pixel format: RGBA byte order in memory (little-endian ABGR32),
   // which uploads straight into a canvas/WebGL texture. Geometry comes from
@@ -691,6 +698,78 @@ EMSCRIPTEN_KEEPALIVE void otto_run_frame(uint32_t buttons, int skip)
 }
 
 EMSCRIPTEN_KEEPALIVE void otto_close(void) { Otto::CloseROM(); }
+
+// ---- the eyes: debugger access ---------------------------------------------
+// Thin C exports over mednafen's pce debugger (core/mednafen/pce/debug.cpp,
+// compiled in via -DWANT_DEBUGGER; bit-identical emulation, hooks dormant
+// until used). Pausing is frame-grained and lives in the frontend: it simply
+// stops calling otto_run_frame. Breakpoints trap exactly (the per-instruction
+// callback records the PC) and surface at the end of the frame.
+
+// All access goes through the DebuggerInfoStruct function pointers the core
+// registers on the game info (avoids reaching for hidden-visibility symbols).
+
+// Address spaces: "cpu" (16-bit logical), "physical" (21-bit), "ram",
+// "pram" (VCE palette), "vram0"/"sat0" (+"vram1"/"sat1" on the 2nd VDC).
+EMSCRIPTEN_KEEPALIVE void otto_dbg_read(const char* space, uint32 addr, uint32 len, uint8* buf)
+{
+ for(const auto& as : *Otto::GameInfo->Debugger->AddressSpaces)
+  if(as.name == space)
+  {
+   as.GetAddressSpaceBytes(as.name.c_str(), addr, len, buf);
+   return;
+  }
+}
+
+// Registers: 0:PC 1:A 2:X 3:Y 4:SP 5:P 6-13:MPR0-7 (HuC6280::GSREG_*,
+// resolved through the "CPU" register group).
+EMSCRIPTEN_KEEPALIVE uint32 otto_dbg_reg(uint32 id)
+{
+ return (*Otto::GameInfo->Debugger->RegGroups)[0]->GetRegister(id, NULL, 0);
+}
+
+// Disassemble one instruction at logical address A into buf (>= 256 bytes);
+// returns the address of the next instruction.
+EMSCRIPTEN_KEEPALIVE uint32 otto_dbg_disasm(uint32 A, char* buf)
+{
+ uint32 a = A & 0xFFFF;
+ Otto::GameInfo->Debugger->Disassemble(a, 0xFFFFFFFF, buf);
+ return a;
+}
+
+// Exact-PC breakpoint trap. Types are mednafen's BPOINT_* (debug.h):
+// 1=read 2=write 3=PC 4=io-read 5=io-write 6=aux-read(vram/pram) 7=aux-write.
+static bool dbg_bp_hit = false;
+static uint32 dbg_bp_pc = 0;
+
+static void DbgCPUCB(uint32 PC, bool bpoint)
+{
+ if(bpoint && !dbg_bp_hit)
+ {
+  dbg_bp_hit = true;
+  dbg_bp_pc = PC;
+ }
+}
+
+EMSCRIPTEN_KEEPALIVE void otto_dbg_bp_add(int type, uint32 a1, uint32 a2)
+{
+ Otto::GameInfo->Debugger->AddBreakPoint(type, a1, a2, true);
+ Otto::GameInfo->Debugger->SetCPUCallback(DbgCPUCB, false);
+}
+
+EMSCRIPTEN_KEEPALIVE void otto_dbg_bp_flush(int type)
+{
+ Otto::GameInfo->Debugger->FlushBreakPoints(type);
+}
+
+EMSCRIPTEN_KEEPALIVE int otto_dbg_bp_hit(void)   // read-and-clear
+{
+ const int r = dbg_bp_hit;
+ dbg_bp_hit = false;
+ return r;
+}
+
+EMSCRIPTEN_KEEPALIVE uint32 otto_dbg_bp_pc(void) { return dbg_bp_pc; }
 
 // framebuffer access
 EMSCRIPTEN_KEEPALIVE uint8_t* otto_fb_ptr(void) { return (uint8_t*)Otto::Surface->pixels; }
