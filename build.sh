@@ -81,6 +81,7 @@ PCEAS_SRCS="$PCEAS_SRCS $(ls forge/pceas/pngreadwrite/*.c) $(ls forge/pceas/salv
 
 PCEAS_EMFLAGS="-Oz -flto --closure 1 -sFORCE_FILESYSTEM
  -fwrapv -fno-strict-aliasing -DNDEBUG
+ -DPNG_USER_CONFIG -DNO_GZCOMPRESS -DZ_SOLO -DNO_GZIP
  -sMODULARIZE -sEXPORT_NAME=PceasModule
  -sEXPORTED_RUNTIME_METHODS=callMain,FS,FS_writeFile,FS_readFile,ENV
  -sINVOKE_RUN=0 -sEXIT_RUNTIME=0 -sALLOW_MEMORY_GROWTH=1
