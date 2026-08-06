@@ -32,12 +32,14 @@
  kbd { background: #26262c; border: 1px solid #3a3a42; border-radius: 4px; padding: 0 6px; font: inherit; }
  .keys { font-size: 13px; color: #999; margin-bottom: 8px; }
  input[type=file] { display: none; }
- /* ---- the forge ---- */
- #forgebtn {
+ /* ---- the forge / the eyes ---- */
+ #toolrow { display: flex; gap: 10px; margin-bottom: 20px; }
+ #forgebtn, #eyesbtn {
   background: none; border: 1px solid #3a3a42; border-radius: 6px; color: #999;
-  font: inherit; font-size: 13px; padding: 4px 14px; cursor: pointer; margin-bottom: 20px;
+  font: inherit; font-size: 13px; padding: 4px 14px; cursor: pointer;
  }
  #forgebtn:hover { color: #ff8c3b; border-color: #ff8c3b; }
+ #eyesbtn:hover { color: #4cc9f0; border-color: #4cc9f0; }
  #forge { width: min(92vw, 900px); margin-bottom: 30px; }
  #forge.hidden { display: none; }
  #asmsrc {
@@ -64,6 +66,32 @@
  }
  #asmlog:empty { display: none; }
  #asmlog .err { color: #ff6b6b; }
+ /* ---- the eyes ---- */
+ #eyes { width: min(92vw, 900px); margin-bottom: 30px; }
+ #eyes.hidden { display: none; }
+ #eyesctl { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; font-size: 13px; flex-wrap: wrap; }
+ #eyesctl button {
+  background: #26262c; border: 1px solid #3a3a42; border-radius: 6px; color: #bbb;
+  font: inherit; font-size: 13px; padding: 4px 12px; cursor: pointer;
+ }
+ #eyesctl button:hover:not(:disabled) { color: #4cc9f0; border-color: #4cc9f0; }
+ #eyesctl button:disabled { opacity: 0.4; cursor: default; }
+ #eyesctl button.armed { background: #ff8c3b; border-color: #ff8c3b; color: #16161a; font-weight: 700; }
+ #eyesctl input, #dbgmembox input, #dbgmembox select {
+  background: #101014; border: 1px solid #3a3a42; border-radius: 4px; color: #d8d8d8;
+  font: inherit; font-size: 13px; padding: 2px 6px;
+ }
+ #eyesctl .hint { color: #666; }
+ #eyesgrid { display: flex; gap: 12px; align-items: flex-start; }
+ #dbgregs, #dbgdis, #dbgmem {
+  background: #101014; border: 1px solid #333; border-radius: 6px; padding: 10px 12px;
+  font-size: 12px; line-height: 1.55; margin: 0; white-space: pre; overflow-x: auto;
+ }
+ #dbgdis { flex: 1; min-width: 0; }
+ #dbgdis .pcline { color: #ff8c3b; }
+ #dbgdis .bpline { color: #ff6b6b; }
+ #dbgmembox { display: flex; flex-direction: column; gap: 8px; }
+ #dbgpal { image-rendering: pixelated; width: 256px; height: 64px; border: 1px solid #333; border-radius: 4px; }
 </style>
 </head>
 <body>
@@ -89,7 +117,37 @@
 </div>
 <div id="status">loading core&hellip;</div>
 
-<button id="forgebtn">&#9874; the forge</button>
+<div id="toolrow">
+ <button id="forgebtn">&#9874; the forge</button>
+ <button id="eyesbtn">&#9673; the eyes</button>
+</div>
+
+<div id="eyes" class="hidden">
+ <div id="eyesctl">
+  <button id="dbgpause">pause</button>
+  <button id="dbgstepi" disabled>step</button>
+  <button id="dbgstepf" disabled>step frame</button>
+  <span class="hint">bp $</span><input id="dbgbpaddr" size="5" maxlength="4" spellcheck="false">
+  <button id="dbgbpset">set</button>
+  <button id="dbgbpclr">clear</button>
+  <span id="dbgstate" class="hint">running</span>
+ </div>
+ <div id="eyesgrid">
+  <pre id="dbgregs"></pre>
+  <pre id="dbgdis"></pre>
+  <div id="dbgmembox">
+   <div>
+    <select id="dbgspace">
+     <option>ram</option><option>cpu</option><option>physical</option><option>pram</option>
+     <option>vram0</option><option>sat0</option><option>vram1</option><option>sat1</option>
+    </select>
+    <span class="hint">$</span><input id="dbgmemaddr" size="6" value="0" spellcheck="false">
+   </div>
+   <pre id="dbgmem"></pre>
+   <canvas id="dbgpal" width="128" height="32"></canvas>
+  </div>
+ </div>
+</div>
 <div id="forge" class="hidden">
  <div id="asmsrc"></div>
  <div id="forgectl">
@@ -289,6 +347,9 @@ const KEYMAP = {
  KeyA: 8, KeyS: 9, KeyD: 10, KeyF: 11,
 };
 addEventListener('keydown', (e) => {
+ // typing in the eyes' text fields never hits the pad; its buttons pass
+ // keys through so you can steer the game while frame-stepping
+ if (e.target.closest && e.target.closest('#eyes') && e.target.matches('input, select')) return;
  const forgeTarget = e.target.closest && e.target.closest('#forge');
  if (forgeTarget) {
   // Keys inside the forge never reach the pad. The editor binds Ctrl+Enter
@@ -310,7 +371,8 @@ addEventListener('keydown', (e) => {
  if (e.code in KEYMAP) { buttons |= 1 << KEYMAP[e.code]; e.preventDefault(); }
 });
 addEventListener('keyup', (e) => {
- if (e.target.closest && e.target.closest('#forge')) return;
+ if (e.target.closest && (e.target.closest('#forge') ||
+     (e.target.closest('#eyes') && e.target.matches('input, select')))) return;
  if (e.code in KEYMAP) { buttons &= ~(1 << KEYMAP[e.code]); e.preventDefault(); }
 });
 
@@ -449,7 +511,7 @@ let lastFpsT = 0, framesSince = 0, fps = 0;
 
 function tick() {
  requestAnimationFrame(tick);
- if (!romLoaded || !actx) return;
+ if (!romLoaded || !actx || dbgPaused) return;
 
  // audio-driven pacing: top the buffer up to AUDIO_TARGET seconds ahead
  let ran = 0;
@@ -459,6 +521,14 @@ function tick() {
   ran++; framesSince++;
  }
  if (ran > 0) present();
+
+ // an armed breakpoint fired mid-frame: freeze at the frame boundary
+ if (dbgBP >= 0 && M._otto_dbg_bp_hit()) {
+  eyesEl.classList.remove('hidden');
+  dbgSetPaused(true);
+  flash(`breakpoint hit @ $${hex(M._otto_dbg_bp_pc(), 4)}`);
+  return;
+ }
 
  const now = performance.now();
  if (now - lastFpsT > 1000) {
@@ -853,6 +923,161 @@ async function exportOtto() {
 
 document.getElementById('asmrun').addEventListener('click', assembleAndRun);
 document.getElementById('asmexport').addEventListener('click', exportOtto);
+
+/* ============================== the eyes ============================= */
+/* otto's debugger: a live window into the running machine, powered by the
+   mednafen pce debugger compiled into the core. Pause is frame-grained;
+   "step" executes exactly one CPU instruction (otto_dbg_step). */
+
+const eyesEl = document.getElementById('eyes');
+const eyesBtn = document.getElementById('eyesbtn');
+const dbgStateEl = document.getElementById('dbgstate');
+const dbgPauseBtn = document.getElementById('dbgpause');
+const dbgStepIBtn = document.getElementById('dbgstepi');
+const dbgStepFBtn = document.getElementById('dbgstepf');
+
+let dbgPaused = false;
+let dbgBP = -1;
+let dbgBuf = 0, dbgMemBuf = 0;   // wasm scratch, allocated on first use
+
+const hex = (v, w) => v.toString(16).toUpperCase().padStart(w, '0');
+
+function dbgRenderRegs() {
+ const r = (i) => M._otto_dbg_reg(i);
+ const p = r(5);
+ const fl = ['N', 'V', 'T', 'B', 'D', 'I', 'Z', 'C']
+  .map((f, i) => (p & (0x80 >> i)) ? f : f.toLowerCase()).join('');
+ let mpr = '';
+ for (let i = 0; i < 8; i++) mpr += hex(r(6 + i), 2) + (i === 3 ? '\n    ' : ' ');
+ document.getElementById('dbgregs').textContent =
+  `PC ${hex(r(0), 4)}\nA  ${hex(r(1), 2)}  X ${hex(r(2), 2)}  Y ${hex(r(3), 2)}\n` +
+  `SP ${hex(r(4), 2)}  P ${hex(p, 2)}\n${fl}\nMPR ${mpr}`;
+}
+
+function dbgRenderDisasm() {
+ if (!dbgBuf) dbgBuf = M._malloc(256);
+ let a = M._otto_dbg_reg(0);
+ const el = document.getElementById('dbgdis');
+ el.innerHTML = '';
+ for (let i = 0; i < 16; i++) {
+  const here = a;
+  a = M._otto_dbg_disasm(a, dbgBuf);
+  const line = document.createElement('span');
+  line.textContent = `${i === 0 ? '>' : here === dbgBP ? '●' : ' '} ${hex(here, 4)}  ${M.UTF8ToString(dbgBuf)}\n`;
+  if (i === 0) line.className = 'pcline';
+  else if (here === dbgBP) line.className = 'bpline';
+  el.appendChild(line);
+ }
+}
+
+function dbgRenderMem() {
+ if (!dbgMemBuf) dbgMemBuf = M._malloc(128);
+ const space = document.getElementById('dbgspace').value;
+ const addr = parseInt(document.getElementById('dbgmemaddr').value, 16) || 0;
+ const sp = M.stringToNewUTF8(space);
+ M._otto_dbg_read(sp, addr, 128, dbgMemBuf);
+ M._free(sp);
+ const bytes = new Uint8Array(M.HEAPU8.buffer, dbgMemBuf, 128);
+ let out = '';
+ for (let row = 0; row < 8; row++) {
+  const b = bytes.subarray(row * 16, row * 16 + 16);
+  out += hex(addr + row * 16, 5) + '  ' +
+   Array.from(b, (v) => hex(v, 2)).join(' ') + '  ' +
+   Array.from(b, (v) => (v >= 32 && v < 127) ? String.fromCharCode(v) : '.').join('') + '\n';
+ }
+ document.getElementById('dbgmem').textContent = out;
+}
+
+function dbgRenderPalette() {
+ if (!dbgMemBuf) dbgMemBuf = M._malloc(128);
+ const pal = M._malloc(1024);
+ const sp = M.stringToNewUTF8('pram');
+ M._otto_dbg_read(sp, 0, 1024, pal);
+ M._free(sp);
+ const words = new Uint16Array(M.HEAPU8.buffer.slice(pal, pal + 1024));
+ M._free(pal);
+ const ctx = document.getElementById('dbgpal').getContext('2d');
+ const img = ctx.createImageData(128, 32);
+ // 512 colors: 32 palette rows (0-15 BG, 16-31 SPR) of 16, 9-bit GRB, 8x1 cells
+ for (let i = 0; i < 512; i++) {
+  const w = words[i];
+  const cx = (i & 15) * 8, cy = (i >> 4);
+  for (let px = 0; px < 8; px++) {
+   const p = (cy * 128 + cx + px) * 4;
+   img.data[p + 0] = ((w >> 3) & 7) * 36;
+   img.data[p + 1] = ((w >> 6) & 7) * 36;
+   img.data[p + 2] = (w & 7) * 36;
+   img.data[p + 3] = 255;
+  }
+ }
+ ctx.putImageData(img, 0, 0);
+}
+
+function dbgRefresh() {
+ if (!romLoaded || !M) return;
+ dbgRenderRegs();
+ dbgRenderDisasm();
+ dbgRenderMem();
+ dbgRenderPalette();
+}
+
+function dbgSetPaused(p) {
+ dbgPaused = p;
+ dbgPauseBtn.textContent = p ? 'resume' : 'pause';
+ dbgPauseBtn.classList.toggle('armed', p);
+ dbgStepIBtn.disabled = dbgStepFBtn.disabled = !p;
+ dbgStateEl.textContent = p ? `paused @ $${hex(M._otto_dbg_reg(0), 4)}` : 'running';
+ if (p) {
+  statusEl.textContent = 'paused — the eyes are watching';
+  dbgRefresh();
+ } else if (actx) {
+  audioSent = Math.max(audioSent, actx.currentTime);   // no catch-up burst
+ }
+}
+
+eyesBtn.addEventListener('click', () => {
+ eyesEl.classList.toggle('hidden');
+ if (!eyesEl.classList.contains('hidden')) dbgRefresh();
+});
+
+dbgPauseBtn.addEventListener('click', () => { if (romLoaded) dbgSetPaused(!dbgPaused); });
+
+dbgStepIBtn.addEventListener('click', () => {
+ if (!dbgPaused) return;
+ M._otto_dbg_step();
+ present();               // partial raster: the frame so far, as drawn
+ dbgSetPaused(true);      // refresh labels + views
+});
+
+dbgStepFBtn.addEventListener('click', () => {
+ if (!dbgPaused) return;
+ M._otto_run_frame(inputWord(), 0);   // held keys steer the frame
+ pushAudio();
+ present();
+ dbgSetPaused(true);
+});
+
+document.getElementById('dbgbpset').addEventListener('click', () => {
+ const a = parseInt(document.getElementById('dbgbpaddr').value, 16);
+ if (isNaN(a)) { flash('bp: bad address'); return; }
+ M._otto_dbg_bp_flush(3);
+ M._otto_dbg_bp_add(3, a, a);
+ dbgBP = a;
+ flash(`breakpoint set @ $${hex(a, 4)}`);
+ dbgRefresh();
+});
+
+document.getElementById('dbgbpclr').addEventListener('click', () => {
+ M._otto_dbg_bp_flush(3);
+ dbgBP = -1;
+ flash('breakpoints cleared');
+ dbgRefresh();
+});
+
+// live-ish view while running: light refresh twice a second when open
+setInterval(() => {
+ if (!eyesEl.classList.contains('hidden') && romLoaded && !dbgPaused) dbgRefresh();
+}, 500);
 
 /* ============================== boot ================================= */
 

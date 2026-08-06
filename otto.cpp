@@ -699,6 +699,19 @@ EMSCRIPTEN_KEEPALIVE void otto_run_frame(uint32_t buttons, int skip)
 
 EMSCRIPTEN_KEEPALIVE void otto_close(void) { Otto::CloseROM(); }
 
+// ---- inert iconv -----------------------------------------------------------
+// pce/debug.cpp uses iconv only to pretty-print Shift-JIS glyphs when logging
+// CD BIOS font calls — a path otto (cartridge-only) can never take. musl's
+// real iconv drags ~100KB of character tables into the wasm; these stubs
+// override libc at link time and simply report "no conversion available".
+
+extern "C" {
+ typedef void* otto_iconv_t;
+ otto_iconv_t iconv_open(const char* to, const char* from) { return (otto_iconv_t)-1; }
+ size_t iconv(otto_iconv_t cd, char** inbuf, size_t* inleft, char** outbuf, size_t* outleft) { return (size_t)-1; }
+ int iconv_close(otto_iconv_t cd) { return 0; }
+}
+
 // ---- the eyes: debugger access ---------------------------------------------
 // Thin C exports over mednafen's pce debugger (core/mednafen/pce/debug.cpp,
 // compiled in via -DWANT_DEBUGGER; bit-identical emulation, hooks dormant
@@ -770,6 +783,26 @@ EMSCRIPTEN_KEEPALIVE int otto_dbg_bp_hit(void)   // read-and-clear
 }
 
 EMSCRIPTEN_KEEPALIVE uint32 otto_dbg_bp_pc(void) { return dbg_bp_pc; }
+
+// ---- instruction stepping --------------------------------------------------
+// The pce frame loop is just HuCPU.Run() driven by the VCE's event handler
+// (installed by every normal frame), and HuC6280::Run(StepMode=true) executes
+// exactly one instruction while still servicing events. So after at least one
+// frame has run, stepping is: sync-exactly via the continuous CPU callback,
+// run one instruction, drop back to breakpoint-only mode. Resuming normal
+// frames afterward is safe: mednafen pce frames are variable-length, so the
+// next Emulate() simply completes the current video frame from wherever the
+// machine stands.
+
+EMSCRIPTEN_KEEPALIVE void otto_dbg_step(void)
+{
+ // continuous mode makes the core's CPUHandler sync the VCE to the exact
+ // cycle before the instruction executes (it also feeds DbgCPUCB, harmless)
+ Otto::GameInfo->Debugger->SetCPUCallback(DbgCPUCB, true);
+ MDFN_IEN_PCE::HuCPU.Run(true);
+ Otto::GameInfo->Debugger->SetCPUCallback(DbgCPUCB, false);
+ dbg_bp_hit = false;            // a step onto a breakpoint is not a trap
+}
 
 // framebuffer access
 EMSCRIPTEN_KEEPALIVE uint8_t* otto_fb_ptr(void) { return (uint8_t*)Otto::Surface->pixels; }
